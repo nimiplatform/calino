@@ -3,6 +3,7 @@ import { Capacitor } from '@capacitor/core'
 import { useTranslation } from 'react-i18next'
 import { SettingsPageHeading } from './SettingsPageHeading'
 import { WebMCPSettings } from './WebMCPSettings'
+import { NimiBackupCard } from '@/nimi/NimiBackupCard'
 import { useState, useRef } from 'react'
 import { useCalendarStore } from '@/store/calendarStore'
 import { useSettingsStore } from '@/store/settingsStore'
@@ -311,6 +312,8 @@ export function DataSettings({ searchControl }: { searchControl?: JSX.Element })
   return (
     <section className={`${styles.section} ${styles.sectionActive}`} data-component="data-settings">
       <SettingsPageHeading title={t('data.title')} searchControl={searchControl} />
+
+      <NimiBackupCard variant="settings" />
 
       <div className={styles.group}>
         <div className={styles.groupLabel}>{t('data.importExport')}</div>

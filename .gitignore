@@ -5,8 +5,10 @@ node_modules/
 
 # Build output
 dist/
+dist-web/
 dist-ssr/
 build/
+.nimi/local/
 *.tsbuildinfo
 
 # Local env files

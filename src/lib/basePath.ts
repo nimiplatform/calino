@@ -8,7 +8,9 @@ import { normalizeBasePath, withBasePath } from '@/config/basePath'
  * time, so this follows `CALINO_BASE_PATH`.
  */
 export function getBasePath(): string {
-  return normalizeBasePath(import.meta.env.BASE_URL).replace(/\/+$/, '')
+  const raw = (import.meta.env.BASE_URL ?? '').trim()
+  if (!raw || raw === '/' || raw === './' || raw === '.') return ''
+  return normalizeBasePath(raw).replace(/\/+$/, '')
 }
 
 /**

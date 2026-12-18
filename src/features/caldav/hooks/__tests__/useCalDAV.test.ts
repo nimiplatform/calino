@@ -14,6 +14,9 @@ vi.mock('../../client/discovery')
 vi.mock('@/features/jmap/backend/JmapCalendarBackend', () => ({
   createJmapCalendarBackend: vi.fn(),
 }))
+vi.mock('@/features/carddav/client/createBackend', () => ({
+  createContactsBackend: vi.fn().mockRejectedValue(new Error('CardDAV disabled in unit test')),
+}))
 
 vi.mock('../../client/credentials')
 vi.mock('../../sync/accountStorage')

@@ -1,5 +1,7 @@
 import { readFileSync, existsSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { defineConfig, loadEnv, type UserConfig } from 'vite'
+import { nimiAppVitePlugin } from '@nimiplatform/app-tools/vite'
 import react from '@vitejs/plugin-react'
 import path from 'path'
 import { nodePolyfills } from 'vite-plugin-node-polyfills'
@@ -9,6 +11,8 @@ import { carddavMockPlugin } from './e2e/fixtures/vite-carddav-mock'
 import { normalizeBasePath } from './src/config/basePath.ts'
 import { contentSecurityPolicy } from './src/config/contentSecurityPolicy.ts'
 import { fontScalePostcss } from './src/config/fontScale.ts'
+
+const repoRoot = path.dirname(fileURLToPath(import.meta.url))
 
 const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf-8'))
 
@@ -59,8 +63,20 @@ const devHost = process.env.CALINO_DEV_HOST
 // match `ws:`, but Firefox does not, and it raises the blocked socket as an
 // uncaught NS_ERROR_CONTENT_BLOCKED. The dev-served page names it explicitly.
 // Builds never load the HMR client, so this stays out of production CSPs.
-const hmr = devHost ? true : { host: 'localhost', port: 8080 }
-const devConnectSources = typeof hmr === 'object' ? [`ws://${hmr.host}:${hmr.port}`] : []
+const hmr = devHost || !isSelfHosted ? true : { host: 'localhost', port: 8080 }
+const devConnectSources =
+  typeof hmr === 'object'
+    ? [`ws://${hmr.host}:${hmr.port}`, 'ws://127.0.0.1:*', 'ws://localhost:*']
+    : ['ws://127.0.0.1:*', 'ws://localhost:*']
+
+// Nimi Runtime / Shell signaling & local PC coordination channels for managed-web and web carriers.
+const nimiConnectSources = [
+  'wss:',
+  'http://127.0.0.1:*',
+  'http://localhost:*',
+  'ws://127.0.0.1:*',
+  'ws://localhost:*',
+]
 
 // The Tauri CLI sets TAURI_ENV_* while it runs the desktop build (desktop/).
 // The desktop shell's IPC channel is `ipc:` on Linux and http://ipc.localhost
@@ -75,6 +91,7 @@ const appConfig = {
   // must not be exposed to browser code.
   envPrefix: ['VITE_', 'CALINO_GITHUB_REPO', 'CALINO_CONTACT_EMAIL', 'CALINO_ENABLE_SW'],
   define: {
+    'import.meta.env.VITE_NIMI_MODE': JSON.stringify('1'),
     __APP_VERSION__: JSON.stringify(pkg.version),
     __CALINO_CONFIG__: JSON.stringify(calinoConfig),
     __CALINO_SELF_HOSTED__: JSON.stringify(isSelfHosted),
@@ -90,6 +107,7 @@ const appConfig = {
           contentSecurityPolicy(allowHttpConnections, [
             ...(ctx.server ? devConnectSources : []),
             ...desktopConnectSources,
+            ...nimiConnectSources,
           ])
         ),
     },
@@ -114,6 +132,7 @@ const appConfig = {
       'desktop',
       'desktop.camel-vibe.ts.net',
       'localhost',
+      '127.0.0.1',
       ...(process.env.CALINO_DEV_ALLOWED_HOSTS?.split(',').map((h) => h.trim()) ?? []),
     ].filter(Boolean),
     // `hmr.host`/`hmr.port` describe what the *browser* dials, not what we
@@ -195,8 +214,24 @@ const appConfig = {
 
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), 'CALINO_BASE_PATH')
+  const explicitBase = process.env.CALINO_BASE_PATH ?? env.CALINO_BASE_PATH
+  const isWebCarrier =
+    mode === 'web' || mode === 'web-release' || process.env.NIMI_APP_CARRIER === 'web'
+  const outDir = path.resolve(repoRoot, isWebCarrier ? 'dist-web' : 'dist/renderer')
   return {
     ...appConfig,
-    base: normalizeBasePath(process.env.CALINO_BASE_PATH ?? env.CALINO_BASE_PATH),
+    ...(explicitBase ? { base: normalizeBasePath(explicitBase) } : {}),
+    plugins: [
+      nimiAppVitePlugin({
+        root: repoRoot,
+        ...(isWebCarrier ? { env: { NIMI_APP_CARRIER: 'web' } } : {}),
+      }),
+      ...appConfig.plugins,
+    ],
+    build: {
+      ...appConfig.build,
+      outDir,
+      emptyOutDir: true,
+    },
   }
 })

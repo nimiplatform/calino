@@ -13,4 +13,5 @@ interface ImportMetaEnv {
   readonly CALINO_GITHUB_REPO?: string
   readonly CALINO_CONTACT_EMAIL?: string
   readonly CALINO_ENABLE_SW?: string
+  readonly VITE_NIMI_MODE?: string
 }

@@ -8,7 +8,15 @@ import { defineConfig, globalIgnores } from 'eslint/config'
 export default defineConfig([
   // .claude/ may contain nested git worktrees with their own tsconfig.json,
   // which confuses typescript-eslint's tsconfigRootDir resolution.
-  globalIgnores(['dist', '.claude', 'android/app/build', 'desktop/src-tauri/target']),
+  globalIgnores([
+    'dist',
+    'dist-web',
+    '.nimi',
+    '.agents',
+    '.claude',
+    'android/app/build',
+    'desktop/src-tauri/target',
+  ]),
   {
     files: ['**/*.{ts,tsx}'],
     extends: [

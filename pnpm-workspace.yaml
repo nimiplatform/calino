@@ -1,0 +1,13 @@
+packages:
+  - .
+
+onlyBuiltDependencies:
+  - esbuild
+  - protobufjs
+
+overrides:
+  vitest: "^5.1.2"
+  picomatch: "^4.0.5"
+  brace-expansion: "^5.0.8"
+  "@nimiplatform/app-shell": "file:../../../nimi/.local/tarballs/nimiplatform-app-shell-0.26.0.tgz"
+  "@nimiplatform/app-tools": "file:../../../nimi/.local/tarballs/nimiplatform-app-tools-0.17.0.tgz"

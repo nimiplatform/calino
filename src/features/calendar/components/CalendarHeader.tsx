@@ -24,17 +24,20 @@ import {
   setWeekWindowStart,
   useWeekWindowStart,
 } from '../weekWindow'
+import { isZhLocale } from '@/nimi/env'
 import type { ViewType } from '@/types'
 import styles from './CalendarHeader.module.css'
 
 interface CalendarHeaderProps {
   onToggleSidebar?: () => void
   onOpenCommandPalette?: () => void
+  onOpenAIAssistant?: () => void
 }
 
 export function CalendarHeader({
   onToggleSidebar,
   onOpenCommandPalette,
+  onOpenAIAssistant,
 }: CalendarHeaderProps): JSX.Element {
   const { t } = useTranslation(['calendar', 'common'])
   useHomeTimezone()
@@ -702,6 +705,19 @@ export function CalendarHeader({
           <SearchIcon />
         </button>
 
+        {onOpenAIAssistant && (
+          <button
+            type="button"
+            className={styles.iconButton}
+            onClick={onOpenAIAssistant}
+            aria-label={isZhLocale() ? '打开 AI 日程助手' : 'Open AI Schedule Assistant'}
+            title={isZhLocale() ? 'AI 日程助手' : 'AI Schedule Assistant'}
+            data-component="nimi-ai-trigger"
+          >
+            <SparklesIcon />
+          </button>
+        )}
+
         {/* Keyboard reordering (Alt+Arrow) has no visual pick-up cue, so the
             resulting position is announced instead. */}
         <div className={styles.srOnly} role="status" aria-live="polite">
@@ -1033,6 +1049,25 @@ function SearchIcon(): JSX.Element {
     >
       <circle cx="11" cy="11" r="7" />
       <path d="M21 21L16.65 16.65" />
+    </svg>
+  )
+}
+
+function SparklesIcon(): JSX.Element {
+  return (
+    <svg
+      width="18"
+      height="18"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z" />
+      <path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z" />
     </svg>
   )
 }

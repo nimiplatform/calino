@@ -2,6 +2,8 @@
 
 **A lightweight CalDAV calendar for the web.**
 
+> **Nimi App Adaptation (`nimiplatform/calino`, branch `nimi`)**: Adapted from upstream [Ivan-Malinovski/calino](https://github.com/Ivan-Malinovski/calino) (MIT license, baseline commit `bddecc74bfbba679ee5cfb8aeaf862672b5f991a`) for Nimi Desktop (`managed-web`) and Hosted Web (`web`) carriers (`app_id: io.github.nimiplatform.calino`, `public_slug: calino`). Preserves Calino's local-first calendar views, recurrence, `.ics` import/export, and Guest Preview startup while adding the **Nimi AI Schedule Assistant** (`planner` slot) and explicit **Nimi PC Calendar Backup & Sync** (`scope.client.storage`) with strict guest-draft isolation.
+
 ---
 
 <div align="center">

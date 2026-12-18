@@ -1,0 +1,53 @@
+schema_version: 2
+app_id: io.github.nimiplatform.calino
+profile: standalone
+manifest_role: submitted-input
+carriers:
+  - managed-web
+  - web
+locales:
+  en:
+    display_name: Calino
+    summary: Local-first calendar with month/week/day/agenda/task/journal views, .ics import/export, Nimi AI schedule assistant, and Nimi PC calendar backup.
+  zh:
+    display_name: Calino 日历
+    summary: 本地优先的私密日历，支持月/周/日/议程/待办/日记视图、.ics 导入导出、Nimi AI 日程助手与 Nimi PC 日历备份同步。
+surface_tone: auto
+access_mode: guest-preview
+public_slug: calino
+routing_mode: spa
+app_access:
+  - runtime.consume
+ai_slots:
+  - slot_id: planner
+    capability_contract: text.generate
+    label: AI Schedule Assistant
+    description: Natural-language quick-add event parsing, daily/weekly time-block planning, and schedule conflict summaries.
+    required: true
+remote_access:
+  mode: direct
+storage_policy:
+  kind: nimi-mediated-default
+build:
+  output_dir: dist/renderer
+  build_command: pnpm run build
+  test_command: pnpm run test:app
+  targets:
+    desktop-universal:
+      payload_path: dist/renderer
+      runtime_entry: payload/index.html
+      build_command: pnpm run build
+    web:
+      payload_path: dist-web
+      runtime_entry: payload/index.html
+      build_command: pnpm run build:web
+local_development:
+  electron:
+    renderer_origin: http://127.0.0.1:4405
+  web:
+    command: pnpm run dev:web
+    local_port: 4405
+metadata:
+  icon: assets/icon.png
+  homepage_url: https://github.com/nimiplatform/calino
+  support_url: https://github.com/nimiplatform/calino/issues

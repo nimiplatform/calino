@@ -45,6 +45,9 @@ import { CalDAVProvider } from './features/caldav/hooks/CalDAVProvider'
 import { useCalDAV } from './features/caldav/hooks/useCalDAV'
 import { openEventDeepLink } from './lib/deepLink'
 import { useAIPhotoImport } from './features/aiVision/useAIPhotoImport'
+import { NimiAssistantDrawer } from './nimi/NimiAssistantDrawer'
+import { NimiGuestImportDialog } from './nimi/NimiGuestImportDialog'
+import { useStartNimiSync } from './nimi/useNimiSync'
 import type { ViewType } from './types'
 
 import { findEventById } from './lib/events'
@@ -227,7 +230,7 @@ function useViewManager(): void {
   // user has switched off, whose routes still resolve if navigated to
   // directly.
   const isCalendarRoute = URL_TO_VIEW[location.pathname] !== undefined
-  const isRootRoute = location.pathname === '/'
+  const isRootRoute = location.pathname === '/' || location.pathname.endsWith('/index.html')
 
   // Sync URL -> State (only when URL changes externally)
   useEffect(() => {
@@ -331,6 +334,7 @@ function CalendarApp(): JSX.Element {
   // animation off the isOpen prop and unmounting would cut that short.
   const [paletteMounted, setPaletteMounted] = useState(false)
   const [isShortcutsHelpOpen, setIsShortcutsHelpOpen] = useState(false)
+  const [isAIAssistantOpen, setIsAIAssistantOpen] = useState(false)
   const [isSidebarOpen, setIsSidebarOpen] = useState(false)
   const [integrationsMounted, setIntegrationsMounted] = useState(false)
   const sidebarCollapsed = useSettingsStore((state) => state.sidebarCollapsed)
@@ -767,6 +771,16 @@ function CalendarApp(): JSX.Element {
     setOverlayOpen(true)
   }, [setOverlayOpen])
 
+  const handleOpenAIAssistant = useCallback(() => {
+    setIsAIAssistantOpen(true)
+    setOverlayOpen(true)
+  }, [setOverlayOpen])
+
+  const handleCloseAIAssistant = useCallback(() => {
+    setIsAIAssistantOpen(false)
+    setOverlayOpen(false)
+  }, [setOverlayOpen])
+
   // Right-hand agenda panel resize. The panel sits on the right, so dragging
   // its left edge leftwards (negative delta) widens it.
   const handleAgendaResizeStart = useCallback(
@@ -796,6 +810,7 @@ function CalendarApp(): JSX.Element {
       <CalendarHeader
         onToggleSidebar={handleToggleSidebar}
         onOpenCommandPalette={handleOpenCommandPalette}
+        onOpenAIAssistant={handleOpenAIAssistant}
       />
       <div className="appContent" data-sidebar-collapsed={sidebarCollapsed || undefined}>
         <ErrorBoundary fallback={null}>
@@ -932,6 +947,7 @@ function CalendarApp(): JSX.Element {
           setOverlayOpen(false)
         }}
       />
+      <NimiAssistantDrawer isOpen={isAIAssistantOpen} onClose={handleCloseAIAssistant} />
     </div>
   )
 }
@@ -955,6 +971,7 @@ function GitHubPagesRedirect(): null {
 
 function App(): JSX.Element {
   const { t } = useTranslation()
+  useStartNimiSync()
   const loadConfigFile = useConfigStore((state) => state.loadConfigFile)
   const configLoaded = useConfigStore((state) => state.configLoaded)
   const perUser = useConfigStore((state) => state.perUser)
@@ -1052,6 +1069,7 @@ function App(): JSX.Element {
           {!Capacitor.isNativePlatform() && <CookieConsent />}
           <HostedConfigSignIn />
           <MasterPasswordPrompt />
+          <NimiGuestImportDialog />
           <Routes>
             <Route path="/month" element={<CalendarApp />} />
             <Route path="/year" element={<CalendarApp />} />
@@ -1082,6 +1100,7 @@ function App(): JSX.Element {
               }
             />
             <Route path="/setup" element={<SetupPage />} />
+            <Route path="*" element={<CalendarApp />} />
           </Routes>
         </CalDAVProvider>
       </ThemeProvider>
