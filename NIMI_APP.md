@@ -7,7 +7,7 @@ Calino is a local-first, privacy-focused calendar for Nimi Desktop and Hosted We
 1. Open Calino to start using your local calendar immediately—no sign-in is required for Guest Preview. You can dismiss or explore the welcome dialog with sample data, create events with the `+` button or `C` shortcut, and switch views at any time.
 2. Open **AI Assistant** from the header toolbar to type a natural-language schedule request (for example, `"Tomorrow 3pm-4:30pm Product roadmap review, remind 15m before"`) and review the parsed title, date, time, recurrence, location, and reminder before confirming to save it to your calendar.
 3. Switch to the **Plan & Digest** tab in the AI Assistant to stream a daily or weekly overview that highlights busy blocks, flags overlapping conflicts, and recommends focus-time slots.
-4. To back up or restore your calendars, events, categories, and settings on your Nimi PC, open **Nimi PC Backup** in the sidebar footer or **Settings -> Data**.
+4. To back up or restore your calendars, events, and categories on your Nimi PC, open **Settings -> Data** and choose **Back up to Nimi PC** or **Restore from Nimi PC**.
 
 ## Models and configuration
 
@@ -19,8 +19,8 @@ AI routing and credentials are managed by Nimi Center on your Nimi PC. Calino ne
 
 - **Guest Preview (before connecting Nimi):** Calendars, events, tasks, journal entries, and settings are stored locally in your browser (`localStorage` and IndexedDB) and are **not** synced to your Nimi PC. You can export `.ics` files locally at any time.
 - **Nimi PC Calendar Backup & Sync (when connected):** Uses Nimi Runtime managed storage (`scope.client.storage`) under your connected Nimi account. Snapshots over the JSON size limit automatically spill over to Runtime `assets` with SHA-256 integrity metadata.
-- **Strict guest isolation:** Guest local events are never silently merged into a connected Nimi PC account. When you connect while non-empty guest events exist, Calino prompts you explicitly to import guest events into your Nimi account backup, load your Nimi PC backup, or keep working without merging.
-- **Disconnect, revocation, or sign-out:** In-flight AI streams are cancelled immediately, authenticated backup state and cached account snapshots are cleared, and unconfirmed local changes are clearly indicated as not saved to Nimi PC.
+- **Explicit on-demand backup & restore:** Local calendar data is never silently overwritten or merged when connecting to Nimi. You decide explicitly in **Settings -> Data** when to back up to or restore from your Nimi PC.
+- **Disconnect, revocation, or sign-out:** In-flight AI streams are cancelled immediately while your active local calendar stays intact. Explicit sign-out or revocation clears cached Nimi PC backup metadata in memory.
 
 ## Known limitations
 

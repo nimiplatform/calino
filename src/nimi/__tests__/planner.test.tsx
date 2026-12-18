@@ -4,10 +4,12 @@ import {
   NIMI_CONNECTION_REQUIRED_REASON_CODE,
   type NimiAppScope,
   type NimiRequireRuntimeResult,
+  type NimiShellElement,
+  type NimiShellSlotState,
 } from '@nimiplatform/app-shell'
 import type { NimiLocalAppTextTurnEvent } from '@nimiplatform/sdk/app'
 import { useCalendarStore } from '@/store/calendarStore'
-import { setRequireRuntimeOverride } from '../env'
+import { isPlannerSlotReady, setRequireRuntimeOverride } from '../env'
 import {
   abortAllNimiPlannerStreams,
   buildCalendarEventFromDraft,
@@ -20,6 +22,7 @@ import {
   streamScheduleDigest,
 } from '../planner'
 import { NimiAssistantDrawer } from '../NimiAssistantDrawer'
+import { NimiBackupCard } from '../NimiBackupCard'
 import type { CalendarEvent } from '@/types'
 
 function createFakeStream(
@@ -335,5 +338,63 @@ describe('Nimi AI Schedule Planner', () => {
     expect(storedEvents).toHaveLength(1)
     expect(storedEvents[0].title).toBe('Nimi 生态路线图评审')
     expect(storedEvents[0].reminders?.[0].minutesBefore).toBe(15)
+  })
+
+  it('checks planner slot readiness via official isNimiSlotReady helper', () => {
+    const makeShell = (slot: NimiShellSlotState | null): NimiShellElement =>
+      ({ getSlotState: vi.fn(() => slot) }) as unknown as NimiShellElement
+
+    expect(isPlannerSlotReady(null)).toBe(false)
+    expect(isPlannerSlotReady(makeShell(null))).toBe(false)
+    expect(
+      isPlannerSlotReady(
+        makeShell({
+          slotId: 'planner',
+          capabilityContract: 'text.generate',
+          label: 'AI Schedule Assistant',
+          modelName: '',
+          source: 'unset',
+          posture: 'unset',
+          ready: false,
+        })
+      )
+    ).toBe(false)
+    expect(
+      isPlannerSlotReady(
+        makeShell({
+          slotId: 'planner',
+          capabilityContract: 'text.generate',
+          label: 'AI Schedule Assistant',
+          modelName: 'llama3.2',
+          source: 'local',
+          posture: 'local-configured',
+          ready: true,
+        })
+      )
+    ).toBe(true)
+  })
+
+  it('renders NimiBackupCard in Settings without Guest Preview badges and returns quietly on connection-required', async () => {
+    const requireMock = vi.fn(
+      async (): Promise<NimiRequireRuntimeResult> => ({
+        ok: false,
+        reason: 'disconnected',
+        reasonCode: NIMI_CONNECTION_REQUIRED_REASON_CODE,
+        prompted: true,
+      })
+    )
+    setRequireRuntimeOverride(requireMock)
+
+    const { container } = render(<NimiBackupCard />)
+    expect(container.textContent).not.toMatch(/Guest Preview|Not connected|Connected to Nimi/i)
+
+    const saveBtn = container.querySelector('[data-action="nimi-backup-save"]') as HTMLButtonElement
+    expect(saveBtn).not.toBeNull()
+    fireEvent.click(saveBtn)
+
+    await waitFor(() => {
+      expect(requireMock).toHaveBeenCalledWith(expect.objectContaining({ action: 'storage' }))
+    })
+    expect(screen.getByTestId('nimi-backup-description').textContent).not.toMatch(/failed|error/i)
   })
 })

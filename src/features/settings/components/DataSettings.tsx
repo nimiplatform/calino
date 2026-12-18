@@ -313,7 +313,7 @@ export function DataSettings({ searchControl }: { searchControl?: JSX.Element })
     <section className={`${styles.section} ${styles.sectionActive}`} data-component="data-settings">
       <SettingsPageHeading title={t('data.title')} searchControl={searchControl} />
 
-      <NimiBackupCard variant="settings" />
+      <NimiBackupCard />
 
       <div className={styles.group}>
         <div className={styles.groupLabel}>{t('data.importExport')}</div>

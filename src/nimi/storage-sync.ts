@@ -3,8 +3,10 @@ import {
   waitForNimiShell,
   type NimiAppScope,
   type NimiAppSessionSnapshot,
+  type NimiScopeChangeReason,
   type NimiShellElement,
 } from '@nimiplatform/app-shell'
+import { isNimiStorageNotFoundError } from '@nimiplatform/sdk/app'
 import type { NimiJsonValue } from '@nimiplatform/sdk/contracts'
 import { DEFAULT_CALENDAR_COLOR } from '@/config'
 import { useCalendarStore } from '@/store/calendarStore'
@@ -23,20 +25,7 @@ export const CALINO_BACKUP_ASSET_PATH = 'calino/v1/backup-payload.json'
 /** Keep direct JSON writes comfortably under Runtime's 256 KiB single-doc limit. */
 export const INLINE_JSON_LIMIT_BYTES = 200 * 1024
 
-const GUEST_STASH_STORAGE_KEY = 'calino-nimi-guest-stash-v1'
-const WORKSPACE_OWNER_STORAGE_KEY = 'calino-nimi-workspace-owner-v1'
-
-export type WorkspaceOwner = 'guest' | 'nimi-account'
-
-export type NimiSyncState =
-  | 'guest-local'
-  | 'hydrating'
-  | 'needs-guest-decision'
-  | 'confirmed'
-  | 'syncing'
-  | 'dirty'
-  | 'disconnected-unsynced'
-  | 'error'
+export type NimiSyncState = 'idle' | 'hydrating' | 'confirmed' | 'syncing' | 'error'
 
 export interface CalinoBackupData {
   readonly calendars: Calendar[]
@@ -73,26 +62,23 @@ interface CalinoBackupPointer {
   readonly sizeBytes: number
 }
 
-export interface PendingGuestDecision {
-  readonly viewKey: string
-  readonly guestEventCount: number
-  readonly guestCalendarCount: number
-  readonly remoteBackup: CalinoBackupPayload | null
-}
-
 export interface NimiSyncSnapshot {
   readonly nimiMode: boolean
   readonly connected: boolean
-  readonly workspaceOwner: WorkspaceOwner
   readonly syncState: NimiSyncState
   readonly accountLabel: string | null
   readonly viewKey: string | null
   readonly revision: number
   readonly lastConfirmedAt: string | null
   readonly remoteSummary: CalinoBackupSummary | null
-  readonly dirty: boolean
   readonly lastError: string | null
-  readonly pendingGuestDecision: PendingGuestDecision | null
+}
+
+export interface NimiScopeChangeDetail {
+  readonly scope: NimiAppScope | null
+  readonly viewKey?: string | null
+  readonly retained?: boolean
+  readonly reason?: NimiScopeChangeReason
 }
 
 type RuntimeStorage = NimiAppScope['client']['storage']
@@ -122,26 +108,6 @@ export async function computePrefixedSha256(bytes: Uint8Array): Promise<string> 
     .map((byte) => byte.toString(16).padStart(2, '0'))
     .join('')
   return `sha256:${hex}`
-}
-
-function isNotFoundError(error: unknown): boolean {
-  if (!error || typeof error !== 'object') return false
-  const record = error as {
-    code?: unknown
-    reasonCode?: unknown
-    status?: unknown
-    message?: unknown
-  }
-  const combined =
-    `${String(record.code ?? '')} ${String(record.reasonCode ?? '')} ${String(record.message ?? '')}`.toLowerCase()
-  return (
-    record.status === 404 ||
-    combined.includes('not-found') ||
-    combined.includes('not_found') ||
-    combined.includes('not found') ||
-    combined.includes('enoent') ||
-    combined.includes('missing')
-  )
 }
 
 async function readAssetText(
@@ -196,7 +162,7 @@ export async function readCalinoBackup(
   try {
     doc = await storage.readJson(CALINO_BACKUP_JSON_PATH)
   } catch (error) {
-    if (isNotFoundError(error)) return null
+    if (isNimiStorageNotFoundError(error)) return null
     throw error
   }
 
@@ -206,14 +172,20 @@ export async function readCalinoBackup(
 
   if (isValidBackupPointer(doc.value)) {
     const pointer = doc.value
-    const { text, bytes } = await readAssetText(storage.assets, pointer.assetPath)
-    const actualSha = await computePrefixedSha256(bytes)
+    let assetResult: { text: string; bytes: Uint8Array }
+    try {
+      assetResult = await readAssetText(storage.assets, pointer.assetPath)
+    } catch (error) {
+      if (isNimiStorageNotFoundError(error)) return null
+      throw error
+    }
+    const actualSha = await computePrefixedSha256(assetResult.bytes)
     if (actualSha !== pointer.assetSha256) {
       throw new Error(
         `Nimi PC calendar backup integrity check failed: expected ${pointer.assetSha256}, got ${actualSha}`
       )
     }
-    const parsed = JSON.parse(text) as unknown
+    const parsed = JSON.parse(assetResult.text) as unknown
     if (!isValidBackupPayload(parsed)) {
       throw new Error('Corrupted Nimi PC calendar backup asset payload.')
     }
@@ -266,7 +238,7 @@ export async function writeCalinoBackup(
   return { storedVia: 'assets', sizeBytes: bytes.byteLength }
 }
 
-// ── Workspace snapshot / isolation helpers ─────────────────────────────────
+// ── Local calendar snapshot helpers ────────────────────────────────────────
 
 export function captureCurrentCalendarData(): CalinoBackupData {
   const state = useCalendarStore.getState()
@@ -299,123 +271,25 @@ export function summarizeCalendarData(data: CalinoBackupData): CalinoBackupSumma
   }
 }
 
-export function hasNonEmptyGuestWorkspace(data: CalinoBackupData): boolean {
-  if (data.events.length > 0) return true
-  if (data.categories.length > 0) return true
-  if (data.calendars.length > 1) return true
-  if (data.calendars.length === 1 && data.calendars[0].id !== DEFAULT_LOCAL_CALENDAR.id) {
-    return true
-  }
-  return false
-}
-
-export function mergeCalendarData(
-  remote: CalinoBackupData,
-  guest: CalinoBackupData
-): CalinoBackupData {
-  const calendarMap = new Map<string, Calendar>()
-  for (const cal of remote.calendars) calendarMap.set(cal.id, { ...cal })
-  for (const cal of guest.calendars) {
-    if (!calendarMap.has(cal.id)) {
-      calendarMap.set(cal.id, { ...cal, isDefault: false })
-    }
-  }
-  const calendars = [...calendarMap.values()]
-  if (calendars.length === 0) {
-    calendars.push({ ...DEFAULT_LOCAL_CALENDAR })
-  } else if (!calendars.some((c) => c.isDefault)) {
-    calendars[0] = { ...calendars[0], isDefault: true }
-  }
-
-  const eventMap = new Map<string, CalendarEvent>()
-  for (const ev of remote.events) eventMap.set(ev.id, { ...ev })
-  for (const ev of guest.events) {
-    if (!eventMap.has(ev.id)) {
-      eventMap.set(ev.id, { ...ev })
-    }
-  }
-
-  const categoryMap = new Map<string, Category>()
-  for (const cat of remote.categories) categoryMap.set(cat.name, { ...cat })
-  for (const cat of guest.categories) {
-    if (!categoryMap.has(cat.name)) categoryMap.set(cat.name, { ...cat })
-  }
-
-  const ruleMap = new Map<string, AutoCategoryRule>()
-  for (const rule of remote.autoCategoryRules) ruleMap.set(rule.id, { ...rule })
-  for (const rule of guest.autoCategoryRules) {
-    if (!ruleMap.has(rule.id)) ruleMap.set(rule.id, { ...rule })
-  }
-
-  return {
-    calendars,
-    events: [...eventMap.values()],
-    categories: [...categoryMap.values()],
-    autoCategoryRules: [...ruleMap.values()],
-  }
-}
-
-function readStoredOwner(): WorkspaceOwner {
-  if (typeof window === 'undefined') return 'guest'
-  try {
-    return window.localStorage.getItem(WORKSPACE_OWNER_STORAGE_KEY) === 'nimi-account'
-      ? 'nimi-account'
-      : 'guest'
-  } catch {
-    return 'guest'
-  }
-}
-
-function writeStoredOwner(owner: WorkspaceOwner): void {
-  if (typeof window === 'undefined') return
-  try {
-    if (owner === 'nimi-account') {
-      window.localStorage.setItem(WORKSPACE_OWNER_STORAGE_KEY, 'nimi-account')
-    } else {
-      window.localStorage.removeItem(WORKSPACE_OWNER_STORAGE_KEY)
-    }
-  } catch {
-    // Ignore storage failures.
-  }
-}
-
-function saveGuestStash(data: CalinoBackupData): void {
-  if (typeof window === 'undefined') return
-  try {
-    window.localStorage.setItem(GUEST_STASH_STORAGE_KEY, JSON.stringify(data))
-  } catch {
-    // Ignore quota errors.
-  }
-}
-
-function readAndClearGuestStash(): CalinoBackupData | null {
-  if (typeof window === 'undefined') return null
-  try {
-    const raw = window.localStorage.getItem(GUEST_STASH_STORAGE_KEY)
-    window.localStorage.removeItem(GUEST_STASH_STORAGE_KEY)
-    if (!raw) return null
-    const parsed = JSON.parse(raw) as Partial<CalinoBackupData>
-    if (Array.isArray(parsed.calendars) && Array.isArray(parsed.events)) {
-      return {
-        calendars: parsed.calendars,
-        events: parsed.events,
-        categories: Array.isArray(parsed.categories) ? parsed.categories : [],
-        autoCategoryRules: Array.isArray(parsed.autoCategoryRules) ? parsed.autoCategoryRules : [],
-      }
-    }
-    return null
-  } catch {
-    return null
-  }
-}
-
-function clearGuestStash(): void {
-  if (typeof window === 'undefined') return
-  try {
-    window.localStorage.removeItem(GUEST_STASH_STORAGE_KEY)
-  } catch {
-    // Ignore storage failures.
-  }
+/**
+ * Determines whether a `nimi:scope-change` disconnect event represents an
+ * explicit sign-out / revocation / manual disconnect whose private in-memory
+ * backup metadata cache should be cleared, vs. a transient disconnect where
+ * session metadata and user work must stay intact.
+ */
+export function shouldClearPrivateAccountCache(
+  detail?: Pick<NimiScopeChangeDetail, 'retained' | 'reason'>
+): boolean {
+  if (!detail) return false
+  if (detail.reason === 'transient-disconnect') return false
+  if (detail.retained === true) return false
+  return (
+    detail.retained === false ||
+    detail.reason === 'signed-out' ||
+    detail.reason === 'revoked' ||
+    detail.reason === 'manual-disconnect' ||
+    detail.reason === 'session-changed'
+  )
 }
 
 function resolveAccountLabel(snapshot: NimiAppSessionSnapshot | null): string | null {
@@ -426,7 +300,7 @@ function resolveAccountLabel(snapshot: NimiAppSessionSnapshot | null): string | 
   return null
 }
 
-// ── Session & Sync Controller ──────────────────────────────────────────────
+// ── On-demand Backup & Passive Shell Observer ──────────────────────────────
 
 export class NimiCalendarSyncController {
   private readonly listeners = new Set<SnapshotListener>()
@@ -435,9 +309,6 @@ export class NimiCalendarSyncController {
   private shell: NimiShellElement | null = null
   private activeScope: NimiAppScope | null = null
   private activeViewKey: string | null = null
-  private inMemoryGuestStash: CalinoBackupData | null = null
-  private suppressDirtyTracking = false
-  private unsubCalendarStore: (() => void) | null = null
   private cleanupShellListeners: (() => void) | null = null
   private state: NimiSyncSnapshot
 
@@ -445,16 +316,13 @@ export class NimiCalendarSyncController {
     this.state = {
       nimiMode: isNimiRuntimeBuild(),
       connected: false,
-      workspaceOwner: readStoredOwner(),
-      syncState: 'guest-local',
+      syncState: 'idle',
       accountLabel: null,
       viewKey: null,
       revision: 0,
       lastConfirmedAt: null,
       remoteSummary: null,
-      dirty: false,
       lastError: null,
-      pendingGuestDecision: null,
     }
   }
 
@@ -479,44 +347,27 @@ export class NimiCalendarSyncController {
   }
 
   private applyCalendarData(data: CalinoBackupData): void {
-    this.suppressDirtyTracking = true
-    try {
-      const calendars =
-        data.calendars.length > 0 ? data.calendars : [{ ...DEFAULT_LOCAL_CALENDAR }]
-      useCalendarStore.setState({
-        calendars,
-        events: data.events,
-        categories: data.categories,
-        autoCategoryRules: data.autoCategoryRules,
-        selectedCategoryIds: [],
-        brokenEvents: [],
-        duplicateUidIssues: [],
-        selectedEventId: null,
-        previewEventId: null,
-        previewPosition: null,
-      })
-      useCalendarStore.getState().bumpVersion()
-    } finally {
-      this.suppressDirtyTracking = false
-    }
-  }
-
-  private resetToGuestWorkspace(): void {
-    const stashed = readAndClearGuestStash() ?? this.inMemoryGuestStash
-    this.inMemoryGuestStash = null
-    const nextData: CalinoBackupData = stashed ?? {
-      calendars: [{ ...DEFAULT_LOCAL_CALENDAR }],
-      events: [],
-      categories: [],
-      autoCategoryRules: [],
-    }
-    this.applyCalendarData(nextData)
-    writeStoredOwner('guest')
+    const calendars =
+      data.calendars.length > 0 ? data.calendars : [{ ...DEFAULT_LOCAL_CALENDAR }]
+    useCalendarStore.setState({
+      calendars,
+      events: data.events,
+      categories: data.categories,
+      autoCategoryRules: data.autoCategoryRules,
+      selectedCategoryIds: [],
+      brokenEvents: [],
+      duplicateUidIssues: [],
+      selectedEventId: null,
+      previewEventId: null,
+      previewPosition: null,
+    })
+    useCalendarStore.getState().bumpVersion()
   }
 
   /**
    * Passive startup: observes `<nimi-shell>` without ever calling
-   * `requireNimiRuntime({ silent: false })` or opening Nimi Center.
+   * `requireNimiRuntime`, opening Nimi Center, popping modals, or mutating
+   * the user's local calendar workspace.
    */
   start(): void {
     if (this.started) return
@@ -524,23 +375,6 @@ export class NimiCalendarSyncController {
     const nimiMode = isNimiRuntimeBuild()
     this.setState({ nimiMode })
     if (!nimiMode) return
-
-    this.unsubCalendarStore = useCalendarStore.subscribe((next, prev) => {
-      if (this.suppressDirtyTracking) return
-      const changed =
-        next.events !== prev.events ||
-        next.calendars !== prev.calendars ||
-        next.categories !== prev.categories ||
-        next.autoCategoryRules !== prev.autoCategoryRules
-      if (!changed) return
-
-      if (this.state.workspaceOwner === 'nimi-account') {
-        this.setState({
-          dirty: true,
-          syncState: this.state.connected ? 'dirty' : 'disconnected-unsynced',
-        })
-      }
-    })
 
     const existingShell = getNimiShell()
     if (existingShell) {
@@ -554,14 +388,12 @@ export class NimiCalendarSyncController {
         this.attachShell(shell)
       })
       .catch(() => {
-        // Running standalone outside Nimi Shell — stay silently in Guest Preview.
+        // Running standalone outside Nimi Shell — stay silently local.
       })
   }
 
   stop(): void {
     this.started = false
-    this.unsubCalendarStore?.()
-    this.unsubCalendarStore = null
     this.cleanupShellListeners?.()
     this.cleanupShellListeners = null
     this.shell = null
@@ -575,41 +407,38 @@ export class NimiCalendarSyncController {
     this.cleanupShellListeners?.()
     this.shell = shell
 
-    const onScopeChange = (event: Event) => {
-      const detail = (
-        event as CustomEvent<{ readonly scope: NimiAppScope | null; readonly viewKey: string | null }>
-      ).detail
+    const onScopeChange = (event: Event): void => {
+      const detail = (event as CustomEvent<NimiScopeChangeDetail>).detail
       if (detail?.scope && !detail.scope.signal.aborted) {
         void this.handleScopeConnected(detail.scope, detail.viewKey ?? detail.scope.viewKey)
       } else {
         this.handleScopeLost({
-          purgeAuthenticatedState:
-            !detail?.viewKey || shell.snapshot?.identity?.status !== 'signed-in',
+          clearPrivateCache: shouldClearPrivateAccountCache(detail),
         })
       }
     }
 
-    const onRevoked = () => {
-      this.handleScopeLost({ purgeAuthenticatedState: true })
+    const onRevoked = (): void => {
+      this.handleScopeLost({ clearPrivateCache: true })
     }
 
-    const onDisconnected = (event: Event) => {
+    const onDisconnected = (event: Event): void => {
       const detail = (
-        event as CustomEvent<{ readonly manual: boolean; readonly retained: boolean }>
+        event as CustomEvent<{ readonly manual?: boolean; readonly retained?: boolean }>
       ).detail
       this.handleScopeLost({
-        purgeAuthenticatedState: detail ? !detail.retained : false,
+        clearPrivateCache: detail ? detail.retained === false : false,
       })
     }
 
-    const onStateChange = (event: Event) => {
+    const onStateChange = (event: Event): void => {
       const detail = (event as CustomEvent<{ readonly snapshot: NimiAppSessionSnapshot }>).detail
       const label = resolveAccountLabel(detail?.snapshot ?? shell.snapshot ?? null)
       if (label !== this.state.accountLabel) {
         this.setState({ accountLabel: label })
       }
       if (detail?.snapshot?.identity?.status === 'signed-out') {
-        this.handleScopeLost({ purgeAuthenticatedState: true })
+        this.handleScopeLost({ clearPrivateCache: true })
       }
     }
 
@@ -625,19 +454,20 @@ export class NimiCalendarSyncController {
       shell.removeEventListener('nimi:state-change', onStateChange)
     }
 
-    // Passive hydration ONLY if the host already connected a scope before mount.
+    // Passive metadata refresh ONLY if the host already connected a scope before mount.
     this.setState({ accountLabel: resolveAccountLabel(shell.snapshot ?? null) })
     if (shell.scope && !shell.scope.signal.aborted) {
       void this.handleScopeConnected(shell.scope, shell.scope.viewKey)
     }
   }
 
+  /**
+   * Passively records the connected scope and refreshes remote backup metadata
+   * without ever overwriting the user's local calendar or popping dialogs.
+   */
   async handleScopeConnected(scope: NimiAppScope, viewKey: string): Promise<void> {
     const previousViewKey = this.activeViewKey
-    const isAccountSwitch =
-      previousViewKey !== null &&
-      previousViewKey !== viewKey &&
-      this.state.workspaceOwner === 'nimi-account'
+    const isAccountSwitch = previousViewKey !== null && previousViewKey !== viewKey
 
     this.activeScope = scope
     this.activeViewKey = viewKey
@@ -645,188 +475,73 @@ export class NimiCalendarSyncController {
       connected: true,
       viewKey,
       accountLabel: resolveAccountLabel(this.shell?.snapshot ?? null),
-      syncState: 'hydrating',
       lastError: null,
+      ...(isAccountSwitch
+        ? {
+            syncState: 'idle',
+            revision: 0,
+            lastConfirmedAt: null,
+            remoteSummary: null,
+          }
+        : {}),
     })
-
-    if (isAccountSwitch) {
-      this.resetToGuestWorkspace()
-    }
 
     let remoteBackup: CalinoBackupPayload | null
     try {
       remoteBackup = await readCalinoBackup(scope.client.storage)
-    } catch (error) {
-      this.setState({
-        syncState: 'error',
-        lastError: error instanceof Error ? error.message : String(error),
-      })
+    } catch {
+      // Passive metadata probe must never disrupt the user's calendar with an error banner.
       return
     }
 
-    // Abort if scope changed or revoked while hydrating.
     if (this.activeScope !== scope || scope.signal.aborted) return
 
-    const currentData = captureCurrentCalendarData()
-    const owner = this.state.workspaceOwner
-
-    if (owner === 'guest' && hasNonEmptyGuestWorkspace(currentData)) {
-      // Strict guest-draft isolation: NEVER silently merge guest events into Nimi account!
+    if (remoteBackup) {
       this.setState({
-        syncState: 'needs-guest-decision',
-        remoteSummary: remoteBackup ? remoteBackup.summary : null,
-        revision: remoteBackup?.revision ?? 0,
-        lastConfirmedAt: remoteBackup?.updatedAt ?? null,
-        pendingGuestDecision: {
-          viewKey,
-          guestEventCount: currentData.events.length,
-          guestCalendarCount: currentData.calendars.length,
-          remoteBackup,
-        },
+        syncState: 'confirmed',
+        revision: remoteBackup.revision,
+        lastConfirmedAt: remoteBackup.updatedAt,
+        remoteSummary: remoteBackup.summary,
       })
-      return
+    } else {
+      this.setState({
+        syncState: 'idle',
+        revision: 0,
+        lastConfirmedAt: null,
+        remoteSummary: null,
+      })
     }
-
-    if (owner === 'guest') {
-      // Guest workspace is empty: safe to switch to authenticated Nimi account workspace.
-      writeStoredOwner('nimi-account')
-      if (remoteBackup) {
-        this.applyCalendarData(remoteBackup.data)
-        this.setState({
-          workspaceOwner: 'nimi-account',
-          syncState: 'confirmed',
-          revision: remoteBackup.revision,
-          lastConfirmedAt: remoteBackup.updatedAt,
-          remoteSummary: remoteBackup.summary,
-          dirty: false,
-          pendingGuestDecision: null,
-        })
-      } else {
-        this.setState({
-          workspaceOwner: 'nimi-account',
-          syncState: 'dirty',
-          revision: 0,
-          lastConfirmedAt: null,
-          remoteSummary: null,
-          dirty: false,
-          pendingGuestDecision: null,
-        })
-      }
-      return
-    }
-
-    // Already in nimi-account mode (e.g. reconnect on same viewKey).
-    this.setState({
-      syncState: this.state.dirty ? 'dirty' : remoteBackup ? 'confirmed' : 'dirty',
-      revision: Math.max(this.state.revision, remoteBackup?.revision ?? 0),
-      lastConfirmedAt: remoteBackup?.updatedAt ?? this.state.lastConfirmedAt,
-      remoteSummary: remoteBackup?.summary ?? this.state.remoteSummary,
-      pendingGuestDecision: null,
-    })
   }
 
-  handleScopeLost(options: { readonly purgeAuthenticatedState: boolean }): void {
+  /**
+   * Handles scope loss safely:
+   * - Always aborts in-flight AI planner streams.
+   * - NEVER wipes active calendar events or local schedule data.
+   * - Only clears in-memory private Nimi PC backup metadata cache on explicit
+   *   sign-out / revocation (`clearPrivateCache: true`).
+   */
+  handleScopeLost(options: { readonly clearPrivateCache: boolean }): void {
     abortAllNimiPlannerStreams()
     this.activeScope = null
 
-    if (options.purgeAuthenticatedState) {
+    if (options.clearPrivateCache) {
       this.activeViewKey = null
-      if (this.state.workspaceOwner === 'nimi-account') {
-        this.resetToGuestWorkspace()
-      }
       this.setState({
         connected: false,
-        workspaceOwner: 'guest',
-        syncState: 'guest-local',
+        syncState: 'idle',
         accountLabel: null,
         viewKey: null,
         revision: 0,
         lastConfirmedAt: null,
         remoteSummary: null,
-        dirty: false,
         lastError: null,
-        pendingGuestDecision: null,
       })
       return
     }
 
     this.setState({
       connected: false,
-      pendingGuestDecision: null,
-      syncState:
-        this.state.workspaceOwner === 'nimi-account' ? 'disconnected-unsynced' : 'guest-local',
-    })
-  }
-
-  // ── Explicit guest isolation resolutions ─────────────────────────────────
-
-  async importGuestIntoNimiAccount(): Promise<boolean> {
-    const decision = this.state.pendingGuestDecision
-    const scope = this.activeScope
-    if (!decision || !scope || scope.signal.aborted) return false
-
-    const guestData = captureCurrentCalendarData()
-    const mergedData = decision.remoteBackup
-      ? mergeCalendarData(decision.remoteBackup.data, guestData)
-      : guestData
-
-    this.applyCalendarData(mergedData)
-    writeStoredOwner('nimi-account')
-    clearGuestStash()
-    this.inMemoryGuestStash = null
-    this.setState({
-      workspaceOwner: 'nimi-account',
-      pendingGuestDecision: null,
-      revision: decision.remoteBackup?.revision ?? 0,
-    })
-
-    return this.backupToNimiPc()
-  }
-
-  loadRemoteBackupAndStashGuest(): void {
-    const decision = this.state.pendingGuestDecision
-    if (!decision) return
-
-    const guestData = captureCurrentCalendarData()
-    saveGuestStash(guestData)
-    this.inMemoryGuestStash = guestData
-    writeStoredOwner('nimi-account')
-
-    if (decision.remoteBackup) {
-      this.applyCalendarData(decision.remoteBackup.data)
-      this.setState({
-        workspaceOwner: 'nimi-account',
-        syncState: 'confirmed',
-        revision: decision.remoteBackup.revision,
-        lastConfirmedAt: decision.remoteBackup.updatedAt,
-        remoteSummary: decision.remoteBackup.summary,
-        dirty: false,
-        pendingGuestDecision: null,
-      })
-    } else {
-      this.applyCalendarData({
-        calendars: [{ ...DEFAULT_LOCAL_CALENDAR }],
-        events: [],
-        categories: [],
-        autoCategoryRules: [],
-      })
-      this.setState({
-        workspaceOwner: 'nimi-account',
-        syncState: 'dirty',
-        revision: 0,
-        lastConfirmedAt: null,
-        remoteSummary: null,
-        dirty: false,
-        pendingGuestDecision: null,
-      })
-    }
-  }
-
-  keepGuestLocalWithoutSync(): void {
-    this.setState({
-      workspaceOwner: 'guest',
-      syncState: 'guest-local',
-      pendingGuestDecision: null,
+      syncState: this.state.lastConfirmedAt ? 'confirmed' : 'idle',
     })
   }
 
@@ -849,32 +564,22 @@ export class NimiCalendarSyncController {
     }
 
     const { scope } = guard
+    const sameAccount = this.activeViewKey === scope.viewKey
     this.activeScope = scope
     this.activeViewKey = scope.viewKey
 
-    // If non-empty guest events exist and user clicked Back up explicitly, prompt
-    // first if a remote backup exists so we never blindly overwrite remote data.
-    if (this.state.workspaceOwner === 'guest' && !this.state.pendingGuestDecision) {
+    this.setState({
+      connected: true,
+      viewKey: scope.viewKey,
+      syncState: 'syncing',
+      lastError: null,
+    })
+
+    let baseRevision = sameAccount ? this.state.revision : 0
+    if (baseRevision === 0) {
       try {
         const existingRemote = await readCalinoBackup(scope.client.storage)
-        const localData = captureCurrentCalendarData()
-        if (existingRemote && hasNonEmptyGuestWorkspace(localData)) {
-          this.setState({
-            connected: true,
-            viewKey: scope.viewKey,
-            syncState: 'needs-guest-decision',
-            remoteSummary: existingRemote.summary,
-            revision: existingRemote.revision,
-            lastConfirmedAt: existingRemote.updatedAt,
-            pendingGuestDecision: {
-              viewKey: scope.viewKey,
-              guestEventCount: localData.events.length,
-              guestCalendarCount: localData.calendars.length,
-              remoteBackup: existingRemote,
-            },
-          })
-          return false
-        }
+        baseRevision = existingRemote?.revision ?? 0
       } catch (error) {
         this.setState({
           syncState: 'error',
@@ -884,18 +589,10 @@ export class NimiCalendarSyncController {
       }
     }
 
-    this.setState({
-      connected: true,
-      viewKey: scope.viewKey,
-      syncState: 'syncing',
-      lastError: null,
-      pendingGuestDecision: null,
-    })
-
     const data = captureCurrentCalendarData()
     const summary = summarizeCalendarData(data)
     const now = new Date().toISOString()
-    const nextRevision = this.state.revision + 1
+    const nextRevision = baseRevision + 1
     const payload: CalinoBackupPayload = {
       format: 'calino.nimi-backup/v1',
       schemaVersion: 1,
@@ -908,16 +605,11 @@ export class NimiCalendarSyncController {
 
     try {
       await writeCalinoBackup(scope.client.storage, payload)
-      writeStoredOwner('nimi-account')
-      clearGuestStash()
-      this.inMemoryGuestStash = null
       this.setState({
-        workspaceOwner: 'nimi-account',
         syncState: 'confirmed',
         revision: nextRevision,
         lastConfirmedAt: now,
         remoteSummary: summary,
-        dirty: false,
         lastError: null,
       })
       return true
@@ -949,35 +641,32 @@ export class NimiCalendarSyncController {
     const { scope } = guard
     this.activeScope = scope
     this.activeViewKey = scope.viewKey
-    this.setState({ connected: true, viewKey: scope.viewKey, syncState: 'hydrating', lastError: null })
+    this.setState({
+      connected: true,
+      viewKey: scope.viewKey,
+      syncState: 'hydrating',
+      lastError: null,
+    })
 
     try {
       const remote = await readCalinoBackup(scope.client.storage)
       if (!remote) {
         this.setState({
-          syncState: this.state.workspaceOwner === 'nimi-account' ? 'dirty' : 'guest-local',
+          syncState: 'idle',
+          revision: 0,
+          lastConfirmedAt: null,
           remoteSummary: null,
+          lastError: null,
         })
         return 'empty'
       }
-      if (this.state.workspaceOwner === 'guest') {
-        const localData = captureCurrentCalendarData()
-        if (hasNonEmptyGuestWorkspace(localData)) {
-          saveGuestStash(localData)
-          this.inMemoryGuestStash = localData
-        }
-      }
       this.applyCalendarData(remote.data)
-      writeStoredOwner('nimi-account')
       this.setState({
-        workspaceOwner: 'nimi-account',
         syncState: 'confirmed',
         revision: remote.revision,
         lastConfirmedAt: remote.updatedAt,
         remoteSummary: remote.summary,
-        dirty: false,
         lastError: null,
-        pendingGuestDecision: null,
       })
       return 'restored'
     } catch (error) {

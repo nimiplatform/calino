@@ -46,7 +46,6 @@ import { useCalDAV } from './features/caldav/hooks/useCalDAV'
 import { openEventDeepLink } from './lib/deepLink'
 import { useAIPhotoImport } from './features/aiVision/useAIPhotoImport'
 import { NimiAssistantDrawer } from './nimi/NimiAssistantDrawer'
-import { NimiGuestImportDialog } from './nimi/NimiGuestImportDialog'
 import { useStartNimiSync } from './nimi/useNimiSync'
 import type { ViewType } from './types'
 
@@ -1069,7 +1068,6 @@ function App(): JSX.Element {
           {!Capacitor.isNativePlatform() && <CookieConsent />}
           <HostedConfigSignIn />
           <MasterPasswordPrompt />
-          <NimiGuestImportDialog />
           <Routes>
             <Route path="/month" element={<CalendarApp />} />
             <Route path="/year" element={<CalendarApp />} />

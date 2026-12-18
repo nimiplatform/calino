@@ -59,7 +59,6 @@ import { EditCalendarSettingsModal } from './EditCalendarSettingsModal'
 import { DeleteCalendarDialog } from './DeleteCalendarDialog'
 import { EmptyState } from '@/components/common/EmptyState'
 import { MiniTasksSection } from './MiniTasksSection'
-import { NimiBackupCard } from '@/nimi/NimiBackupCard'
 import { useTranslation } from 'react-i18next'
 import i18n from '@/lib/i18n'
 import { formatDisplayDate } from '@/lib/datetime'
@@ -1077,7 +1076,6 @@ export function Sidebar({
               </div>
             )}
 
-            <NimiBackupCard variant="sidebar" />
             <SyncStatusIndicator />
 
             <div className={styles.footer}>
