@@ -87,6 +87,11 @@ export function NimiBackupCard(): JSX.Element | null {
           <div className={settingsStyles.rowDesc} data-testid="nimi-backup-description">
             {description}
           </div>
+          <div className={settingsStyles.rowDesc}>
+            {zh
+              ? '如果无法确认账号，恢复的日历及后续修改只在本次会话中保留。请在关闭前备份到 Nimi PC。'
+              : 'If Calino can’t identify your account, restored calendars and edits last only for this session. Back up to Nimi PC before closing.'}
+          </div>
         </div>
         <div className={`${settingsStyles.rowControl} ${settingsStyles.rowControlGroup}`}>
           <button

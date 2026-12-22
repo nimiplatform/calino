@@ -513,6 +513,18 @@ const DEFAULT_CALENDAR: Calendar = {
   showTasksInViews: true,
 }
 
+// Older builds wrote restored calendars to the local key with an owner marker.
+// Leave those bytes in place. Only a matching account can reopen that key.
+export const CALINO_WORKSPACE_OWNER_KEY = 'calino-nimi-workspace-owner'
+const SESSION_CALENDAR = 'calino-storage:session'
+
+export function calendarStorageKey(owner: string | AbortSignal | null): string {
+  const legacyOwner = safeLocalStorage.getItem(CALINO_WORKSPACE_OWNER_KEY)
+  if (owner === null) return legacyOwner === null ? 'calino-storage' : 'calino-storage:local'
+  if (typeof owner !== 'string' || !owner.startsWith('account:')) return SESSION_CALENDAR
+  return legacyOwner === owner ? 'calino-storage' : `calino-storage:${owner}`
+}
+
 export const useCalendarStore = create<CalendarStore>()(
   persist(
     (set, get) => ({
@@ -1731,8 +1743,16 @@ export const useCalendarStore = create<CalendarStore>()(
       },
     }),
     {
-      name: 'calino-storage',
-      storage: createJSONStorage(() => safeLocalStorage),
+      name: calendarStorageKey(null),
+      storage: createJSONStorage(() => ({
+        getItem: (key) => (key === SESSION_CALENDAR ? null : safeLocalStorage.getItem(key)),
+        setItem: (key, value) => {
+          if (key !== SESSION_CALENDAR) safeLocalStorage.setItem(key, value)
+        },
+        removeItem: (key) => {
+          if (key !== SESSION_CALENDAR) safeLocalStorage.removeItem(key)
+        },
+      })),
       version: 2,
       migrate: (persistedState: unknown, fromVersion: number) => {
         const state = (persistedState ?? {}) as Partial<CalendarStore>
@@ -1790,6 +1810,23 @@ export const useCalendarStore = create<CalendarStore>()(
     }
   )
 )
+
+export function loadCalendarWorkspace(owner: string | null): void {
+  const name = calendarStorageKey(owner)
+  if (useCalendarStore.persist.getOptions().name === name) return
+  // Reset selections, editor drafts and private records before hydrating the
+  // next partition. The reset must not overwrite either saved calendar.
+  useCalendarStore.persist.setOptions({ name: SESSION_CALENDAR })
+  const { currentDate, currentView, rangeExpansionVersion } = useCalendarStore.getState()
+  useCalendarStore.setState({
+    ...useCalendarStore.getInitialState(),
+    currentDate,
+    currentView,
+    rangeExpansionVersion: rangeExpansionVersion + 1,
+  })
+  useCalendarStore.persist.setOptions({ name })
+  void useCalendarStore.persist.rehydrate()
+}
 
 function applyAutoCategories(
   title: string,

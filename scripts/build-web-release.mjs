@@ -62,6 +62,8 @@ runStep([viteEntry, 'build', '--mode', 'web-release'], buildEnv)
 
 // Remove static files incompatible with Hosted Web SPA hosting.
 const forbiddenPaths = [
+  // Theme CSS is imported as raw text by the theme loader and already ships in the bundle.
+  'themes',
   '404.html',
   'headless.html',
   'service-worker.js',

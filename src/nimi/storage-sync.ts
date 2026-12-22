@@ -10,7 +10,7 @@ import { isNimiStorageNotFoundError } from '@nimiplatform/sdk/app'
 import type { NimiJsonValue } from '@nimiplatform/sdk/contracts'
 import { DEFAULT_CALENDAR_COLOR } from '@/config'
 import { safeLocalStorage } from '@/lib/storage'
-import { useCalendarStore } from '@/store/calendarStore'
+import { calendarStorageKey, loadCalendarWorkspace, useCalendarStore } from '@/store/calendarStore'
 import type { Calendar, CalendarEvent } from '@/types'
 import type { AutoCategoryRule, Category } from '@/types/categories'
 import {
@@ -23,7 +23,6 @@ import { abortAllNimiPlannerStreams } from './planner'
 
 export const CALINO_BACKUP_JSON_PATH = 'calino/v1/backup.json'
 export const CALINO_BACKUP_ASSET_PATH = 'calino/v1/backup-payload.json'
-export const CALINO_WORKSPACE_OWNER_KEY = 'calino-nimi-workspace-owner'
 /** Keep direct JSON writes comfortably under Runtime's 256 KiB single-doc limit. */
 export const INLINE_JSON_LIMIT_BYTES = 200 * 1024
 
@@ -310,15 +309,6 @@ export function shouldIsolateRestoredWorkspace(
   return false
 }
 
-const REVOCATION_REASON_CODES = new Set([
-  'RUNTIME_CLIENT_SOURCE_PAUSED',
-  'RUNTIME_CLIENT_NOT_ADMITTED',
-  'SOURCE_NOT_ALLOWED',
-  'RUNTIME_CLIENT_CONTEXT_INVALID',
-  'PRIMARY_RUNTIME_BINDING_CHANGED',
-  'RUNTIME_CLIENT_SOURCE_CHANGED',
-])
-
 function resolveAccountLabel(snapshot: NimiAppSessionSnapshot | null): string | null {
   if (!snapshot) return null
   if (snapshot.identity.status === 'signed-in' && snapshot.identity.user) {
@@ -331,7 +321,7 @@ function resolveAccountLabel(snapshot: NimiAppSessionSnapshot | null): string | 
  * Resolves the stable view key for a live Nimi scope across Hosted Web and
  * Desktop (`managed-web`):
  * 1. Explicit `explicitViewKey` (e.g. `nimi:scope-change` `detail.viewKey`)
- * 2. Matching `shell.snapshot.webView.viewKey` when `webView.scope === scope`
+ * 2. Matching `shell.snapshot.view.viewKey` when `webView.scope === scope`
  *    or `!webView.scope` (never bleeding a stale `webView` bound to a different
  *    scope or a signed-out snapshot)
  * 3. Fallback to `scope.viewKey` (Desktop `managed-web` or standalone scopes)
@@ -346,7 +336,7 @@ export function resolveViewKey(
 
   const shell = shellOverride !== undefined ? shellOverride : getNimiShell()
   const snapshot = shell?.snapshot ?? null
-  const webView = snapshot?.webView ?? null
+  const webView = snapshot?.view ?? null
   const webViewKey = webView?.viewKey?.trim()
   if (
     webViewKey &&
@@ -359,26 +349,21 @@ export function resolveViewKey(
   return scope.viewKey
 }
 
-/**
- * Resolves the persisted workspace owner identifier stored in
- * `CALINO_WORKSPACE_OWNER_KEY` for cross-reload account isolation.
- * Prefers the durable `snapshot.identity.user.accountId` (`account:<id>`) when
- * signed in, because Hosted Web `web-1-1` and Desktop `connection-1` counters
- * reset across full page reloads. Falls back to `viewKey` when `accountId` is
- * unavailable.
- */
+// A Shell identity outlives individual connections. Only a verified account ID
+// can reopen a saved workspace. Signals and view counters stay in memory.
+type WorkspaceOwner = string | AbortSignal
+
 export function resolveWorkspaceOwnerKey(
   viewKey: string,
   snapshot?: NimiAppSessionSnapshot | null
-): string {
-  const accountId =
-    snapshot?.identity?.status === 'signed-in'
-      ? snapshot.identity.user?.accountId?.trim()
-      : undefined
-  if (accountId) {
-    return `account:${accountId}`
+): WorkspaceOwner {
+  const identity = snapshot?.identity
+  if (identity?.status === 'signed-in') {
+    const accountId = identity.user?.accountId?.trim()
+    if (accountId) return `account:${accountId}`
+    if (identity.signal) return identity.signal
   }
-  return viewKey
+  return `session:${viewKey}`
 }
 
 // ── On-demand Backup & Passive Shell Observer ──────────────────────────────
@@ -390,8 +375,8 @@ export class NimiCalendarSyncController {
   private shell: NimiShellElement | null = null
   private activeScope: NimiAppScope | null = null
   private activeViewKey: string | null = null
-  private activeOwnerKey: string | null = null
-  private restoredWorkspaceOwner: string | null = null
+  private activeOwnerKey: WorkspaceOwner | null = null
+  private restoredWorkspaceOwner: WorkspaceOwner | null = null
   private scopeEpoch = 0
   private cleanupShellListeners: (() => void) | null = null
   private state: NimiSyncSnapshot
@@ -434,41 +419,25 @@ export class NimiCalendarSyncController {
     return this.shell ?? getNimiShell()
   }
 
-  private evaluateScopeBoundary(
-    viewKey: string,
-    ownerKey: string
-  ): {
-    readonly isWorkspaceOwnerMismatch: boolean
-    readonly isAccountSwitch: boolean
-    readonly sameAccount: boolean
-  } {
-    const workspaceOwner = this.readWorkspaceOwner()
-    const isWorkspaceOwnerMismatch = workspaceOwner !== null && workspaceOwner !== ownerKey
-    const sameVerifiedAccount =
-      this.activeOwnerKey !== null &&
-      this.activeOwnerKey === ownerKey &&
-      ownerKey.startsWith('account:')
+  private selectWorkspace(owner: WorkspaceOwner | null): void {
+    if (owner !== null && this.restoredWorkspaceOwner === owner) return
+    const savedOwner =
+      typeof owner === 'string' &&
+      owner.startsWith('account:') &&
+      safeLocalStorage.getItem(calendarStorageKey(owner)) !== null
+        ? owner
+        : null
+    this.restoredWorkspaceOwner = savedOwner
+    loadCalendarWorkspace(savedOwner)
+  }
+
+  private prepareWorkspace(owner: WorkspaceOwner): boolean {
     const isAccountSwitch =
-      isWorkspaceOwnerMismatch ||
-      (this.activeOwnerKey !== null && this.activeOwnerKey !== ownerKey) ||
-      (!sameVerifiedAccount && this.activeViewKey !== null && this.activeViewKey !== viewKey)
-    const sameAccount = !isAccountSwitch && (sameVerifiedAccount || this.activeViewKey === viewKey)
-    return { isWorkspaceOwnerMismatch, isAccountSwitch, sameAccount }
-  }
-
-  private readWorkspaceOwner(): string | null {
-    if (this.restoredWorkspaceOwner) return this.restoredWorkspaceOwner
-    const raw = safeLocalStorage.getItem(CALINO_WORKSPACE_OWNER_KEY)?.trim()
-    return raw ? raw : null
-  }
-
-  private setWorkspaceOwner(ownerKey: string | null): void {
-    this.restoredWorkspaceOwner = ownerKey
-    if (ownerKey) {
-      safeLocalStorage.setItem(CALINO_WORKSPACE_OWNER_KEY, ownerKey)
-    } else {
-      safeLocalStorage.removeItem(CALINO_WORKSPACE_OWNER_KEY)
-    }
+      (this.restoredWorkspaceOwner !== null && this.restoredWorkspaceOwner !== owner) ||
+      (this.activeOwnerKey !== null && this.activeOwnerKey !== owner)
+    if (isAccountSwitch) abortAllNimiPlannerStreams()
+    this.selectWorkspace(owner)
+    return isAccountSwitch
   }
 
   private applyCalendarData(data: CalinoBackupData): void {
@@ -479,6 +448,7 @@ export class NimiCalendarSyncController {
       events: data.events,
       categories: data.categories,
       autoCategoryRules: data.autoCategoryRules,
+      calendarVisibilitySnapshot: null,
       selectedCategoryIds: [],
       brokenEvents: [],
       duplicateUidIssues: [],
@@ -489,20 +459,10 @@ export class NimiCalendarSyncController {
     useCalendarStore.getState().bumpVersion()
   }
 
-  private clearRestoredWorkspace(): void {
-    this.setWorkspaceOwner(null)
-    this.applyCalendarData({
-      calendars: [{ ...DEFAULT_LOCAL_CALENDAR }],
-      events: [],
-      categories: [],
-      autoCategoryRules: [],
-    })
-  }
-
   /**
    * Passive startup: observes `<nimi-shell>` without ever calling
    * `requireNimiRuntime`, opening Nimi Center, popping modals, or mutating
-   * the user's local calendar workspace.
+   * a local calendar that has no account owner.
    */
   start(): void {
     if (this.started) return
@@ -535,6 +495,7 @@ export class NimiCalendarSyncController {
     this.activeScope = null
     this.activeViewKey = null
     this.activeOwnerKey = null
+    this.selectWorkspace(null)
   }
 
   /** Test seam & internal helper to bind a `<nimi-shell>` instance. */
@@ -574,13 +535,10 @@ export class NimiCalendarSyncController {
       })
     }
 
-    const onStateChange = (event: Event): void => {
-      const detail = (event as CustomEvent<{ readonly snapshot?: NimiAppSessionSnapshot }>).detail
-      const snapshot = detail?.snapshot ?? shell.snapshot ?? null
-      const isSignedOut = snapshot?.identity?.status === 'signed-out'
-      const isRevoked =
-        Boolean(snapshot?.pendingRevocation) ||
-        REVOCATION_REASON_CODES.has(snapshot?.issue?.reasonCode ?? '')
+    const applySnapshot = (snapshot: NimiAppSessionSnapshot): void => {
+      const isSignedOut =
+        snapshot.identity.status === 'signed-out' || snapshot.identity.status === 'unavailable'
+      const isRevoked = snapshot.revoked
 
       if (isSignedOut || isRevoked) {
         const hasSessionOrRestoredState =
@@ -594,31 +552,31 @@ export class NimiCalendarSyncController {
           this.state.remoteSummary !== null ||
           this.state.lastError !== null ||
           this.state.syncState !== 'idle' ||
-          this.readWorkspaceOwner() !== null
+          this.restoredWorkspaceOwner !== null
         if (hasSessionOrRestoredState) {
           this.handleScopeLost({ clearPrivateCache: true, clearRestoredWorkspace: true })
         }
-      } else {
-        const signedInAccountId =
-          snapshot?.identity?.status === 'signed-in'
-            ? snapshot.identity.user?.accountId?.trim()
-            : undefined
-        if (signedInAccountId) {
-          const expectedOwner = `account:${signedInAccountId}`
-          const workspaceOwner = this.readWorkspaceOwner()
-          if (
-            (workspaceOwner !== null && workspaceOwner !== expectedOwner) ||
-            (this.activeOwnerKey !== null && this.activeOwnerKey !== expectedOwner)
-          ) {
-            this.handleScopeLost({ clearPrivateCache: true, clearRestoredWorkspace: true })
-          }
+        this.selectWorkspace(null)
+      } else if (snapshot.identity.status === 'signed-in') {
+        const owner = resolveWorkspaceOwnerKey(snapshot.view?.viewKey ?? '', snapshot)
+        if (
+          (this.restoredWorkspaceOwner !== null && this.restoredWorkspaceOwner !== owner) ||
+          (this.activeOwnerKey !== null && this.activeOwnerKey !== owner)
+        ) {
+          this.handleScopeLost({ clearPrivateCache: true, clearRestoredWorkspace: true })
         }
+        this.selectWorkspace(owner)
       }
 
       const label = isSignedOut || isRevoked ? null : resolveAccountLabel(snapshot)
       if (label !== this.state.accountLabel) {
         this.setState({ accountLabel: label })
       }
+    }
+
+    const onStateChange = (event: Event): void => {
+      const detail = (event as CustomEvent<{ readonly snapshot: NimiAppSessionSnapshot }>).detail
+      applySnapshot(detail.snapshot)
     }
 
     shell.addEventListener('nimi:scope-change', onScopeChange)
@@ -633,10 +591,12 @@ export class NimiCalendarSyncController {
       shell.removeEventListener('nimi:state-change', onStateChange)
     }
 
-    // Passive metadata refresh ONLY if the host already connected a scope before mount.
-    this.setState({ accountLabel: resolveAccountLabel(shell.snapshot ?? null) })
-    if (shell.scope && !shell.scope.signal.aborted && !shell.snapshot?.pendingRevocation) {
-      void this.handleScopeConnected(shell.scope, resolveViewKey(shell.scope, undefined, shell))
+    // The Shell may already have published the account transition before this listener mounted.
+    const snapshot = shell.snapshot
+    applySnapshot(snapshot)
+    const view = snapshot.view
+    if (!snapshot.revoked && snapshot.identity.status === 'signed-in' && view?.scope && !view.scope.signal.aborted) {
+      void this.handleScopeConnected(view.scope, view.viewKey)
     }
   }
 
@@ -652,17 +612,7 @@ export class NimiCalendarSyncController {
     const resolvedViewKey = resolveViewKey(scope, viewKey, activeShell)
     const snapshot = activeShell?.snapshot ?? null
     const ownerKey = resolveWorkspaceOwnerKey(resolvedViewKey, snapshot)
-    const { isWorkspaceOwnerMismatch, isAccountSwitch } = this.evaluateScopeBoundary(
-      resolvedViewKey,
-      ownerKey
-    )
-
-    if (isAccountSwitch) {
-      abortAllNimiPlannerStreams()
-      if (isWorkspaceOwnerMismatch) {
-        this.clearRestoredWorkspace()
-      }
-    }
+    const isAccountSwitch = this.prepareWorkspace(ownerKey)
 
     const epoch = ++this.scopeEpoch
     this.activeScope = scope
@@ -728,9 +678,7 @@ export class NimiCalendarSyncController {
     abortAllNimiPlannerStreams()
     this.activeScope = null
 
-    if (options.clearRestoredWorkspace && this.readWorkspaceOwner() !== null) {
-      this.clearRestoredWorkspace()
-    }
+    if (options.clearRestoredWorkspace) this.selectWorkspace(null)
 
     if (options.clearPrivateCache) {
       this.activeViewKey = null
@@ -776,16 +724,8 @@ export class NimiCalendarSyncController {
     const activeShell = this.resolveCurrentShell()
     const viewKey = resolveViewKey(scope, undefined, activeShell)
     const ownerKey = resolveWorkspaceOwnerKey(viewKey, activeShell?.snapshot ?? null)
-    const { isWorkspaceOwnerMismatch, isAccountSwitch, sameAccount } = this.evaluateScopeBoundary(
-      viewKey,
-      ownerKey
-    )
-    if (isAccountSwitch) {
-      abortAllNimiPlannerStreams()
-      if (isWorkspaceOwnerMismatch) {
-        this.clearRestoredWorkspace()
-      }
-    }
+    const sameAccount = this.activeOwnerKey === ownerKey
+    const isAccountSwitch = this.prepareWorkspace(ownerKey)
     const epoch = ++this.scopeEpoch
     this.activeScope = scope
     this.activeViewKey = viewKey
@@ -877,16 +817,7 @@ export class NimiCalendarSyncController {
     const activeShell = this.resolveCurrentShell()
     const viewKey = resolveViewKey(scope, undefined, activeShell)
     const ownerKey = resolveWorkspaceOwnerKey(viewKey, activeShell?.snapshot ?? null)
-    const { isWorkspaceOwnerMismatch, isAccountSwitch } = this.evaluateScopeBoundary(
-      viewKey,
-      ownerKey
-    )
-    if (isAccountSwitch) {
-      abortAllNimiPlannerStreams()
-      if (isWorkspaceOwnerMismatch) {
-        this.clearRestoredWorkspace()
-      }
-    }
+    const isAccountSwitch = this.prepareWorkspace(ownerKey)
     const epoch = ++this.scopeEpoch
     this.activeScope = scope
     this.activeViewKey = viewKey
@@ -918,8 +849,9 @@ export class NimiCalendarSyncController {
         })
         return 'empty'
       }
+      this.restoredWorkspaceOwner = ownerKey
+      useCalendarStore.persist.setOptions({ name: calendarStorageKey(ownerKey) })
       this.applyCalendarData(remote.data)
-      this.setWorkspaceOwner(ownerKey)
       this.setState({
         syncState: 'confirmed',
         revision: remote.revision,

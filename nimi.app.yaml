@@ -48,6 +48,30 @@ local_development:
     command: pnpm run dev:web
     local_port: 4405
 metadata:
+  release_notes: NIMI_RELEASE_NOTES.md
   icon: assets/icon.png
   homepage_url: https://github.com/nimiplatform/calino
   support_url: https://github.com/nimiplatform/calino/issues
+safety_profile:
+  intended_audience: general
+  content_descriptors: []
+  ai:
+    direct_interaction: true
+    interaction_notice: present
+    risk_features: []
+    subject_notice: not-applicable
+    outputs:
+      - modality: text
+        exposure: exportable
+        publication_control: not-applicable
+        in_product_notice: absent
+        export_visible_marking: absent
+        machine_readable_marking: absent
+  data_practices:
+    publisher_direct_external_network: true
+    telemetry: []
+    third_party_account: optional
+    user_content_sharing: private
+    commercial_features: []
+    sensitive_data_categories: [precise-location, contacts]
+  high_impact_decision_uses: []

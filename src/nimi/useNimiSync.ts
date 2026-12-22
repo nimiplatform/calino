@@ -1,4 +1,4 @@
-import { useEffect, useSyncExternalStore } from 'react'
+import { useLayoutEffect, useSyncExternalStore } from 'react'
 import { nimiCalendarSync, type NimiSyncSnapshot } from './storage-sync'
 
 const subscribe = (listener: () => void): (() => void) => nimiCalendarSync.subscribe(listener)
@@ -9,7 +9,7 @@ export function useNimiSync(): NimiSyncSnapshot {
 }
 
 export function useStartNimiSync(): void {
-  useEffect(() => {
+  useLayoutEffect(() => {
     nimiCalendarSync.start()
   }, [])
 }
