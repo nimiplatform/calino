@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -120,6 +120,19 @@ for (const excludedPath of forbiddenPaths) {
     throw new Error(`Hosted Web release output must not contain "${excludedPath}"`)
   }
 }
+
+// Hosted Web serves the SPA directly and permits only external scripts.
+// Keep the theme script synchronous at the start of the body, before React paints.
+const themePath = `_releases/${bundleVersion}/assets/initial-theme.js`
+const theme = indexHtml.match(/<body>\s*<script>([\s\S]*?)<\/script>/)
+if (!theme) {
+  throw new Error('Missing initial theme script in the Hosted Web entry.')
+}
+const hostedHtml = indexHtml
+  .replace(/<script>\s*\/\/ Single Page Apps for GitHub Pages[\s\S]*?<\/script>/, '')
+  .replace(theme[0], `<body>\n    <script src="/${themePath}"></script>`)
+writeFileSync(path.join(outDir, themePath), theme[1])
+writeFileSync(indexHtmlPath, hostedHtml)
 
 if (archivePath) {
   mkdirSync(path.dirname(archivePath), { recursive: true })
