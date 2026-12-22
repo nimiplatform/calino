@@ -9,6 +9,7 @@ import {
 import { isNimiStorageNotFoundError } from '@nimiplatform/sdk/app'
 import type { NimiJsonValue } from '@nimiplatform/sdk/contracts'
 import { DEFAULT_CALENDAR_COLOR } from '@/config'
+import { safeLocalStorage } from '@/lib/storage'
 import { useCalendarStore } from '@/store/calendarStore'
 import type { Calendar, CalendarEvent } from '@/types'
 import type { AutoCategoryRule, Category } from '@/types/categories'
@@ -22,6 +23,7 @@ import { abortAllNimiPlannerStreams } from './planner'
 
 export const CALINO_BACKUP_JSON_PATH = 'calino/v1/backup.json'
 export const CALINO_BACKUP_ASSET_PATH = 'calino/v1/backup-payload.json'
+export const CALINO_WORKSPACE_OWNER_KEY = 'calino-nimi-workspace-owner'
 /** Keep direct JSON writes comfortably under Runtime's 256 KiB single-doc limit. */
 export const INLINE_JSON_LIMIT_BYTES = 200 * 1024
 
@@ -273,24 +275,49 @@ export function summarizeCalendarData(data: CalinoBackupData): CalinoBackupSumma
 
 /**
  * Determines whether a `nimi:scope-change` disconnect event represents an
- * explicit sign-out / revocation / manual disconnect whose private in-memory
- * backup metadata cache should be cleared, vs. a transient disconnect where
- * session metadata and user work must stay intact.
+ * explicit sign-out / revocation / manual disconnect / session change whose
+ * private in-memory backup metadata cache should be cleared, vs. a transient
+ * disconnect where session metadata and user work must stay intact.
+ *
+ * Explicit `signed-out` and `revoked` always clear private caches regardless of
+ * `retained`.
  */
 export function shouldClearPrivateAccountCache(
   detail?: Pick<NimiScopeChangeDetail, 'retained' | 'reason'>
 ): boolean {
   if (!detail) return false
-  if (detail.reason === 'transient-disconnect') return false
-  if (detail.retained === true) return false
+  if (detail.reason === 'signed-out' || detail.reason === 'revoked') return true
+  if (detail.retained === true || detail.reason === 'transient-disconnect') return false
   return (
     detail.retained === false ||
-    detail.reason === 'signed-out' ||
-    detail.reason === 'revoked' ||
     detail.reason === 'manual-disconnect' ||
     detail.reason === 'session-changed'
   )
 }
+
+/**
+ * Determines whether a disconnect reason represents an identity boundary change
+ * (`signed-out`, `revoked`, or `session-changed`) where an account-restored
+ * calendar workspace must be isolated/cleared so private events cannot leak to
+ * a subsequent guest or different Nimi account.
+ */
+export function shouldIsolateRestoredWorkspace(
+  detail?: Pick<NimiScopeChangeDetail, 'retained' | 'reason'>
+): boolean {
+  if (!detail) return false
+  if (detail.reason === 'signed-out' || detail.reason === 'revoked') return true
+  if (detail.reason === 'session-changed' && detail.retained !== true) return true
+  return false
+}
+
+const REVOCATION_REASON_CODES = new Set([
+  'RUNTIME_CLIENT_SOURCE_PAUSED',
+  'RUNTIME_CLIENT_NOT_ADMITTED',
+  'SOURCE_NOT_ALLOWED',
+  'RUNTIME_CLIENT_CONTEXT_INVALID',
+  'PRIMARY_RUNTIME_BINDING_CHANGED',
+  'RUNTIME_CLIENT_SOURCE_CHANGED',
+])
 
 function resolveAccountLabel(snapshot: NimiAppSessionSnapshot | null): string | null {
   if (!snapshot) return null
@@ -298,6 +325,60 @@ function resolveAccountLabel(snapshot: NimiAppSessionSnapshot | null): string | 
     return snapshot.identity.user.displayName || snapshot.identity.user.handle || null
   }
   return null
+}
+
+/**
+ * Resolves the stable view key for a live Nimi scope across Hosted Web and
+ * Desktop (`managed-web`):
+ * 1. Explicit `explicitViewKey` (e.g. `nimi:scope-change` `detail.viewKey`)
+ * 2. Matching `shell.snapshot.webView.viewKey` when `webView.scope === scope`
+ *    or `!webView.scope` (never bleeding a stale `webView` bound to a different
+ *    scope or a signed-out snapshot)
+ * 3. Fallback to `scope.viewKey` (Desktop `managed-web` or standalone scopes)
+ */
+export function resolveViewKey(
+  scope: NimiAppScope,
+  explicitViewKey?: string | null,
+  shellOverride?: NimiShellElement | null
+): string {
+  const explicit = explicitViewKey?.trim()
+  if (explicit) return explicit
+
+  const shell = shellOverride !== undefined ? shellOverride : getNimiShell()
+  const snapshot = shell?.snapshot ?? null
+  const webView = snapshot?.webView ?? null
+  const webViewKey = webView?.viewKey?.trim()
+  if (
+    webViewKey &&
+    snapshot?.identity?.status !== 'signed-out' &&
+    (!webView?.scope || webView.scope === scope)
+  ) {
+    return webViewKey
+  }
+
+  return scope.viewKey
+}
+
+/**
+ * Resolves the persisted workspace owner identifier stored in
+ * `CALINO_WORKSPACE_OWNER_KEY` for cross-reload account isolation.
+ * Prefers the durable `snapshot.identity.user.accountId` (`account:<id>`) when
+ * signed in, because Hosted Web `web-1-1` and Desktop `connection-1` counters
+ * reset across full page reloads. Falls back to `viewKey` when `accountId` is
+ * unavailable.
+ */
+export function resolveWorkspaceOwnerKey(
+  viewKey: string,
+  snapshot?: NimiAppSessionSnapshot | null
+): string {
+  const accountId =
+    snapshot?.identity?.status === 'signed-in'
+      ? snapshot.identity.user?.accountId?.trim()
+      : undefined
+  if (accountId) {
+    return `account:${accountId}`
+  }
+  return viewKey
 }
 
 // ── On-demand Backup & Passive Shell Observer ──────────────────────────────
@@ -309,6 +390,9 @@ export class NimiCalendarSyncController {
   private shell: NimiShellElement | null = null
   private activeScope: NimiAppScope | null = null
   private activeViewKey: string | null = null
+  private activeOwnerKey: string | null = null
+  private restoredWorkspaceOwner: string | null = null
+  private scopeEpoch = 0
   private cleanupShellListeners: (() => void) | null = null
   private state: NimiSyncSnapshot
 
@@ -346,6 +430,47 @@ export class NimiCalendarSyncController {
     }
   }
 
+  private resolveCurrentShell(): NimiShellElement | null {
+    return this.shell ?? getNimiShell()
+  }
+
+  private evaluateScopeBoundary(
+    viewKey: string,
+    ownerKey: string
+  ): {
+    readonly isWorkspaceOwnerMismatch: boolean
+    readonly isAccountSwitch: boolean
+    readonly sameAccount: boolean
+  } {
+    const workspaceOwner = this.readWorkspaceOwner()
+    const isWorkspaceOwnerMismatch = workspaceOwner !== null && workspaceOwner !== ownerKey
+    const sameVerifiedAccount =
+      this.activeOwnerKey !== null &&
+      this.activeOwnerKey === ownerKey &&
+      ownerKey.startsWith('account:')
+    const isAccountSwitch =
+      isWorkspaceOwnerMismatch ||
+      (this.activeOwnerKey !== null && this.activeOwnerKey !== ownerKey) ||
+      (!sameVerifiedAccount && this.activeViewKey !== null && this.activeViewKey !== viewKey)
+    const sameAccount = !isAccountSwitch && (sameVerifiedAccount || this.activeViewKey === viewKey)
+    return { isWorkspaceOwnerMismatch, isAccountSwitch, sameAccount }
+  }
+
+  private readWorkspaceOwner(): string | null {
+    if (this.restoredWorkspaceOwner) return this.restoredWorkspaceOwner
+    const raw = safeLocalStorage.getItem(CALINO_WORKSPACE_OWNER_KEY)?.trim()
+    return raw ? raw : null
+  }
+
+  private setWorkspaceOwner(ownerKey: string | null): void {
+    this.restoredWorkspaceOwner = ownerKey
+    if (ownerKey) {
+      safeLocalStorage.setItem(CALINO_WORKSPACE_OWNER_KEY, ownerKey)
+    } else {
+      safeLocalStorage.removeItem(CALINO_WORKSPACE_OWNER_KEY)
+    }
+  }
+
   private applyCalendarData(data: CalinoBackupData): void {
     const calendars =
       data.calendars.length > 0 ? data.calendars : [{ ...DEFAULT_LOCAL_CALENDAR }]
@@ -362,6 +487,16 @@ export class NimiCalendarSyncController {
       previewPosition: null,
     })
     useCalendarStore.getState().bumpVersion()
+  }
+
+  private clearRestoredWorkspace(): void {
+    this.setWorkspaceOwner(null)
+    this.applyCalendarData({
+      calendars: [{ ...DEFAULT_LOCAL_CALENDAR }],
+      events: [],
+      categories: [],
+      autoCategoryRules: [],
+    })
   }
 
   /**
@@ -399,6 +534,7 @@ export class NimiCalendarSyncController {
     this.shell = null
     this.activeScope = null
     this.activeViewKey = null
+    this.activeOwnerKey = null
   }
 
   /** Test seam & internal helper to bind a `<nimi-shell>` instance. */
@@ -410,35 +546,78 @@ export class NimiCalendarSyncController {
     const onScopeChange = (event: Event): void => {
       const detail = (event as CustomEvent<NimiScopeChangeDetail>).detail
       if (detail?.scope && !detail.scope.signal.aborted) {
-        void this.handleScopeConnected(detail.scope, detail.viewKey ?? detail.scope.viewKey)
+        void this.handleScopeConnected(
+          detail.scope,
+          resolveViewKey(detail.scope, detail.viewKey, shell)
+        )
       } else {
         this.handleScopeLost({
           clearPrivateCache: shouldClearPrivateAccountCache(detail),
+          clearRestoredWorkspace: shouldIsolateRestoredWorkspace(detail),
         })
       }
     }
 
     const onRevoked = (): void => {
-      this.handleScopeLost({ clearPrivateCache: true })
+      this.handleScopeLost({ clearPrivateCache: true, clearRestoredWorkspace: true })
     }
 
     const onDisconnected = (event: Event): void => {
       const detail = (
         event as CustomEvent<{ readonly manual?: boolean; readonly retained?: boolean }>
       ).detail
+      const manual = Boolean(detail?.manual)
+      const retained = detail?.retained ?? !manual
       this.handleScopeLost({
-        clearPrivateCache: detail ? detail.retained === false : false,
+        clearPrivateCache: !retained,
+        clearRestoredWorkspace: false,
       })
     }
 
     const onStateChange = (event: Event): void => {
-      const detail = (event as CustomEvent<{ readonly snapshot: NimiAppSessionSnapshot }>).detail
-      const label = resolveAccountLabel(detail?.snapshot ?? shell.snapshot ?? null)
+      const detail = (event as CustomEvent<{ readonly snapshot?: NimiAppSessionSnapshot }>).detail
+      const snapshot = detail?.snapshot ?? shell.snapshot ?? null
+      const isSignedOut = snapshot?.identity?.status === 'signed-out'
+      const isRevoked =
+        Boolean(snapshot?.pendingRevocation) ||
+        REVOCATION_REASON_CODES.has(snapshot?.issue?.reasonCode ?? '')
+
+      if (isSignedOut || isRevoked) {
+        const hasSessionOrRestoredState =
+          this.activeScope !== null ||
+          this.activeViewKey !== null ||
+          this.activeOwnerKey !== null ||
+          this.state.connected ||
+          this.state.viewKey !== null ||
+          this.state.revision > 0 ||
+          this.state.lastConfirmedAt !== null ||
+          this.state.remoteSummary !== null ||
+          this.state.lastError !== null ||
+          this.state.syncState !== 'idle' ||
+          this.readWorkspaceOwner() !== null
+        if (hasSessionOrRestoredState) {
+          this.handleScopeLost({ clearPrivateCache: true, clearRestoredWorkspace: true })
+        }
+      } else {
+        const signedInAccountId =
+          snapshot?.identity?.status === 'signed-in'
+            ? snapshot.identity.user?.accountId?.trim()
+            : undefined
+        if (signedInAccountId) {
+          const expectedOwner = `account:${signedInAccountId}`
+          const workspaceOwner = this.readWorkspaceOwner()
+          if (
+            (workspaceOwner !== null && workspaceOwner !== expectedOwner) ||
+            (this.activeOwnerKey !== null && this.activeOwnerKey !== expectedOwner)
+          ) {
+            this.handleScopeLost({ clearPrivateCache: true, clearRestoredWorkspace: true })
+          }
+        }
+      }
+
+      const label = isSignedOut || isRevoked ? null : resolveAccountLabel(snapshot)
       if (label !== this.state.accountLabel) {
         this.setState({ accountLabel: label })
-      }
-      if (detail?.snapshot?.identity?.status === 'signed-out') {
-        this.handleScopeLost({ clearPrivateCache: true })
       }
     }
 
@@ -456,25 +635,43 @@ export class NimiCalendarSyncController {
 
     // Passive metadata refresh ONLY if the host already connected a scope before mount.
     this.setState({ accountLabel: resolveAccountLabel(shell.snapshot ?? null) })
-    if (shell.scope && !shell.scope.signal.aborted) {
-      void this.handleScopeConnected(shell.scope, shell.scope.viewKey)
+    if (shell.scope && !shell.scope.signal.aborted && !shell.snapshot?.pendingRevocation) {
+      void this.handleScopeConnected(shell.scope, resolveViewKey(shell.scope, undefined, shell))
     }
   }
 
   /**
    * Passively records the connected scope and refreshes remote backup metadata
    * without ever overwriting the user's local calendar or popping dialogs.
+   * On cross-account `viewKey` / `accountId` switch, aborts in-flight AI streams,
+   * clears previous account backup metadata, and isolates any calendar workspace
+   * that was restored from a different account.
    */
-  async handleScopeConnected(scope: NimiAppScope, viewKey: string): Promise<void> {
-    const previousViewKey = this.activeViewKey
-    const isAccountSwitch = previousViewKey !== null && previousViewKey !== viewKey
+  async handleScopeConnected(scope: NimiAppScope, viewKey?: string): Promise<void> {
+    const activeShell = this.resolveCurrentShell()
+    const resolvedViewKey = resolveViewKey(scope, viewKey, activeShell)
+    const snapshot = activeShell?.snapshot ?? null
+    const ownerKey = resolveWorkspaceOwnerKey(resolvedViewKey, snapshot)
+    const { isWorkspaceOwnerMismatch, isAccountSwitch } = this.evaluateScopeBoundary(
+      resolvedViewKey,
+      ownerKey
+    )
 
+    if (isAccountSwitch) {
+      abortAllNimiPlannerStreams()
+      if (isWorkspaceOwnerMismatch) {
+        this.clearRestoredWorkspace()
+      }
+    }
+
+    const epoch = ++this.scopeEpoch
     this.activeScope = scope
-    this.activeViewKey = viewKey
+    this.activeViewKey = resolvedViewKey
+    this.activeOwnerKey = ownerKey
     this.setState({
       connected: true,
-      viewKey,
-      accountLabel: resolveAccountLabel(this.shell?.snapshot ?? null),
+      viewKey: resolvedViewKey,
+      accountLabel: resolveAccountLabel(snapshot),
       lastError: null,
       ...(isAccountSwitch
         ? {
@@ -494,7 +691,7 @@ export class NimiCalendarSyncController {
       return
     }
 
-    if (this.activeScope !== scope || scope.signal.aborted) return
+    if (this.scopeEpoch !== epoch || this.activeScope !== scope || scope.signal.aborted) return
 
     if (remoteBackup) {
       this.setState({
@@ -516,16 +713,28 @@ export class NimiCalendarSyncController {
   /**
    * Handles scope loss safely:
    * - Always aborts in-flight AI planner streams.
-   * - NEVER wipes active calendar events or local schedule data.
-   * - Only clears in-memory private Nimi PC backup metadata cache on explicit
-   *   sign-out / revocation (`clearPrivateCache: true`).
+   * - NEVER wipes pure local/guest calendar events on disconnect or sign-out.
+   * - Clears in-memory private Nimi PC backup metadata cache on explicit
+   *   sign-out / revocation / non-retained disconnect (`clearPrivateCache: true`).
+   * - Isolates and clears calendar data explicitly restored from a signed-out
+   *   or revoked account (`clearRestoredWorkspace: true`), while preserving it
+   *   across transient disconnects (`retained: true`).
    */
-  handleScopeLost(options: { readonly clearPrivateCache: boolean }): void {
+  handleScopeLost(options: {
+    readonly clearPrivateCache: boolean
+    readonly clearRestoredWorkspace?: boolean
+  }): void {
+    this.scopeEpoch += 1
     abortAllNimiPlannerStreams()
     this.activeScope = null
 
+    if (options.clearRestoredWorkspace && this.readWorkspaceOwner() !== null) {
+      this.clearRestoredWorkspace()
+    }
+
     if (options.clearPrivateCache) {
       this.activeViewKey = null
+      this.activeOwnerKey = null
       this.setState({
         connected: false,
         syncState: 'idle',
@@ -564,15 +773,36 @@ export class NimiCalendarSyncController {
     }
 
     const { scope } = guard
-    const sameAccount = this.activeViewKey === scope.viewKey
+    const activeShell = this.resolveCurrentShell()
+    const viewKey = resolveViewKey(scope, undefined, activeShell)
+    const ownerKey = resolveWorkspaceOwnerKey(viewKey, activeShell?.snapshot ?? null)
+    const { isWorkspaceOwnerMismatch, isAccountSwitch, sameAccount } = this.evaluateScopeBoundary(
+      viewKey,
+      ownerKey
+    )
+    if (isAccountSwitch) {
+      abortAllNimiPlannerStreams()
+      if (isWorkspaceOwnerMismatch) {
+        this.clearRestoredWorkspace()
+      }
+    }
+    const epoch = ++this.scopeEpoch
     this.activeScope = scope
-    this.activeViewKey = scope.viewKey
+    this.activeViewKey = viewKey
+    this.activeOwnerKey = ownerKey
 
     this.setState({
       connected: true,
-      viewKey: scope.viewKey,
+      viewKey,
       syncState: 'syncing',
       lastError: null,
+      ...(isAccountSwitch
+        ? {
+            revision: 0,
+            lastConfirmedAt: null,
+            remoteSummary: null,
+          }
+        : {}),
     })
 
     let baseRevision = sameAccount ? this.state.revision : 0
@@ -581,6 +811,7 @@ export class NimiCalendarSyncController {
         const existingRemote = await readCalinoBackup(scope.client.storage)
         baseRevision = existingRemote?.revision ?? 0
       } catch (error) {
+        if (this.scopeEpoch !== epoch || scope.signal.aborted) return false
         this.setState({
           syncState: 'error',
           lastError: error instanceof Error ? error.message : String(error),
@@ -588,6 +819,8 @@ export class NimiCalendarSyncController {
         return false
       }
     }
+
+    if (this.scopeEpoch !== epoch || scope.signal.aborted) return false
 
     const data = captureCurrentCalendarData()
     const summary = summarizeCalendarData(data)
@@ -605,6 +838,7 @@ export class NimiCalendarSyncController {
 
     try {
       await writeCalinoBackup(scope.client.storage, payload)
+      if (this.scopeEpoch !== epoch || scope.signal.aborted) return false
       this.setState({
         syncState: 'confirmed',
         revision: nextRevision,
@@ -614,6 +848,7 @@ export class NimiCalendarSyncController {
       })
       return true
     } catch (error) {
+      if (this.scopeEpoch !== epoch || scope.signal.aborted) return false
       this.setState({
         syncState: 'error',
         lastError: error instanceof Error ? error.message : String(error),
@@ -639,17 +874,40 @@ export class NimiCalendarSyncController {
     }
 
     const { scope } = guard
+    const activeShell = this.resolveCurrentShell()
+    const viewKey = resolveViewKey(scope, undefined, activeShell)
+    const ownerKey = resolveWorkspaceOwnerKey(viewKey, activeShell?.snapshot ?? null)
+    const { isWorkspaceOwnerMismatch, isAccountSwitch } = this.evaluateScopeBoundary(
+      viewKey,
+      ownerKey
+    )
+    if (isAccountSwitch) {
+      abortAllNimiPlannerStreams()
+      if (isWorkspaceOwnerMismatch) {
+        this.clearRestoredWorkspace()
+      }
+    }
+    const epoch = ++this.scopeEpoch
     this.activeScope = scope
-    this.activeViewKey = scope.viewKey
+    this.activeViewKey = viewKey
+    this.activeOwnerKey = ownerKey
     this.setState({
       connected: true,
-      viewKey: scope.viewKey,
+      viewKey,
       syncState: 'hydrating',
       lastError: null,
+      ...(isAccountSwitch
+        ? {
+            revision: 0,
+            lastConfirmedAt: null,
+            remoteSummary: null,
+          }
+        : {}),
     })
 
     try {
       const remote = await readCalinoBackup(scope.client.storage)
+      if (this.scopeEpoch !== epoch || scope.signal.aborted) return 'blocked'
       if (!remote) {
         this.setState({
           syncState: 'idle',
@@ -661,6 +919,7 @@ export class NimiCalendarSyncController {
         return 'empty'
       }
       this.applyCalendarData(remote.data)
+      this.setWorkspaceOwner(ownerKey)
       this.setState({
         syncState: 'confirmed',
         revision: remote.revision,
@@ -670,6 +929,7 @@ export class NimiCalendarSyncController {
       })
       return 'restored'
     } catch (error) {
+      if (this.scopeEpoch !== epoch || scope.signal.aborted) return 'blocked'
       this.setState({
         syncState: 'error',
         lastError: error instanceof Error ? error.message : String(error),

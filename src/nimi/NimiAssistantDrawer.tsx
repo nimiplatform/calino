@@ -7,6 +7,7 @@ import { useSettingsStore } from '@/store/settingsStore'
 import { homeTimezone } from '@/lib/homeTimezone'
 import { showToast } from '@/lib/toast'
 import { isZhLocale, PLANNER_SLOT_ID } from './env'
+import { nimiCalendarSync } from './storage-sync'
 import {
   buildCalendarEventFromDraft,
   computeBusyHours,
@@ -117,6 +118,25 @@ export function NimiAssistantDrawer({
   }, [isOpen, onClose])
 
   useEffect(() => {
+    let lastViewKey = nimiCalendarSync.getSnapshot().viewKey
+    return nimiCalendarSync.subscribe((snapshot) => {
+      const nextViewKey = snapshot.viewKey
+      if (lastViewKey !== null && nextViewKey !== lastViewKey) {
+        parseAbortRef.current?.abort()
+        digestAbortRef.current?.abort()
+        setParsing(false)
+        setDraft(null)
+        setRawStreamPreview('')
+        setParseError(null)
+        setDigestStreaming(false)
+        setDigestMarkdown('')
+        setDigestError(null)
+      }
+      lastViewKey = nextViewKey
+    })
+  }, [])
+
+  useEffect(() => {
     return () => {
       parseAbortRef.current?.abort()
       digestAbortRef.current?.abort()
@@ -176,6 +196,12 @@ export function NimiAssistantDrawer({
     setDraft(null)
     setPrompt('')
     setRawStreamPreview('')
+  }
+
+  const handleDiscardDraft = (): void => {
+    setDraft(null)
+    setRawStreamPreview('')
+    setParseError(null)
   }
 
   const handleEditInModal = (): void => {
@@ -559,6 +585,14 @@ export function NimiAssistantDrawer({
                       onClick={handleEditInModal}
                     >
                       {zh ? '完整表单编辑' : 'Edit in Form'}
+                    </button>
+                    <button
+                      type="button"
+                      className={styles.secondaryBtn}
+                      onClick={handleDiscardDraft}
+                      data-testid="nimi-quick-add-discard"
+                    >
+                      {zh ? '放弃建议' : 'Discard'}
                     </button>
                   </div>
                 </div>

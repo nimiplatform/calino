@@ -215,15 +215,43 @@ const appConfig = {
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), 'CALINO_BASE_PATH')
   const explicitBase = process.env.CALINO_BASE_PATH ?? env.CALINO_BASE_PATH
+  const isWebRelease = mode === 'web-release'
   const isWebCarrier =
-    mode === 'web' || mode === 'web-release' || process.env.NIMI_APP_CARRIER === 'web'
+    mode === 'web' || isWebRelease || process.env.NIMI_APP_CARRIER === 'web'
   const outDir = path.resolve(repoRoot, isWebCarrier ? 'dist-web' : 'dist/renderer')
+  const releaseVersion =
+    process.env.NIMI_WEB_VERSION?.trim() ||
+    (typeof pkg.version === 'string' ? pkg.version.trim() : '') ||
+    '0.0.0'
+  const releaseAssetsDir = `_releases/${releaseVersion}/assets`
+  const resolvedBase = isWebRelease
+    ? '/'
+    : explicitBase
+      ? normalizeBasePath(explicitBase)
+      : isWebCarrier
+        ? '/'
+        : undefined
   return {
     ...appConfig,
-    ...(explicitBase ? { base: normalizeBasePath(explicitBase) } : {}),
+    ...(resolvedBase ? { base: resolvedBase } : {}),
+    ...(isWebRelease
+      ? {
+          worker: {
+            format: 'es' as const,
+            rollupOptions: {
+              output: {
+                entryFileNames: `${releaseAssetsDir}/[name]-[hash].js`,
+                chunkFileNames: `${releaseAssetsDir}/[name]-[hash].js`,
+                assetFileNames: `${releaseAssetsDir}/[name]-[hash][extname]`,
+              },
+            },
+          },
+        }
+      : {}),
     plugins: [
       nimiAppVitePlugin({
         root: repoRoot,
+        ...(isWebRelease ? { release: true } : {}),
         ...(isWebCarrier ? { env: { NIMI_APP_CARRIER: 'web' } } : {}),
       }),
       ...appConfig.plugins,
@@ -232,6 +260,16 @@ export default defineConfig(({ mode }) => {
       ...appConfig.build,
       outDir,
       emptyOutDir: true,
+      ...(isWebCarrier
+        ? {
+            rollupOptions: {
+              ...appConfig.build.rollupOptions,
+              input: {
+                main: path.resolve(__dirname, 'index.html'),
+              },
+            },
+          }
+        : {}),
     },
   }
 })

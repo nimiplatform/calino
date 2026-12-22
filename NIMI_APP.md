@@ -20,7 +20,7 @@ AI routing and credentials are managed by Nimi Center on your Nimi PC. Calino ne
 - **Guest Preview (before connecting Nimi):** Calendars, events, tasks, journal entries, and settings are stored locally in your browser (`localStorage` and IndexedDB) and are **not** synced to your Nimi PC. You can export `.ics` files locally at any time.
 - **Nimi PC Calendar Backup & Sync (when connected):** Uses Nimi Runtime managed storage (`scope.client.storage`) under your connected Nimi account. Snapshots over the JSON size limit automatically spill over to Runtime `assets` with SHA-256 integrity metadata.
 - **Explicit on-demand backup & restore:** Local calendar data is never silently overwritten or merged when connecting to Nimi. You decide explicitly in **Settings -> Data** when to back up to or restore from your Nimi PC.
-- **Disconnect, revocation, or sign-out:** In-flight AI streams are cancelled immediately while your active local calendar stays intact. Explicit sign-out or revocation clears cached Nimi PC backup metadata in memory.
+- **Disconnect, revocation, or sign-out:** In-flight AI streams are cancelled immediately while your local un-restored calendar stays intact. Explicit sign-out, revocation, or switching Nimi accounts clears cached Nimi PC backup metadata and isolates any calendar workspace explicitly restored from a previous Nimi account.
 
 ## Known limitations
 

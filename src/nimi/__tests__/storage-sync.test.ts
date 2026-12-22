@@ -8,17 +8,22 @@ import {
 } from '@nimiplatform/app-shell'
 import type { NimiLocalAppTextTurnEvent } from '@nimiplatform/sdk/app'
 import { useCalendarStore } from '@/store/calendarStore'
+import { createLocalStorageMock } from '@/test/storageMock'
 import type { CalendarEvent } from '@/types'
 import { setRequireRuntimeOverride } from '../env'
 import { abortAllNimiPlannerStreams, streamParseScheduleEvent } from '../planner'
 import {
   CALINO_BACKUP_ASSET_PATH,
   CALINO_BACKUP_JSON_PATH,
+  CALINO_WORKSPACE_OWNER_KEY,
   INLINE_JSON_LIMIT_BYTES,
   NimiCalendarSyncController,
   computePrefixedSha256,
   readCalinoBackup,
+  resolveViewKey,
+  resolveWorkspaceOwnerKey,
   shouldClearPrivateAccountCache,
+  shouldIsolateRestoredWorkspace,
   writeCalinoBackup,
   type CalinoBackupPayload,
 } from '../storage-sync'
@@ -110,26 +115,50 @@ function createInMemoryRuntimeStorage() {
   }
 }
 
+interface FakeShellSnapshot {
+  readonly identity: {
+    readonly status: 'checking' | 'signed-out' | 'unavailable' | 'signed-in'
+    readonly user?: { readonly displayName: string; readonly accountId?: string }
+  }
+  readonly runtime?: { readonly status: string; readonly scope?: NimiAppScope }
+  readonly pendingRevocation?: boolean
+  readonly issue?: { readonly reasonCode: string; readonly message?: string } | null
+  readonly webView?: { readonly viewKey: string; readonly scope: NimiAppScope | null } | null
+}
+
 function createFakeShellElement(): {
   shell: NimiShellElement
   openCenter: ReturnType<typeof vi.fn>
+  setState: (scope: NimiAppScope | null, snapshot: FakeShellSnapshot) => void
   dispatchScope: (
     scope: NimiAppScope | null,
     viewKey: string | null,
-    options?: { readonly retained?: boolean; readonly reason?: NimiScopeChangeReason }
+    options?: {
+      readonly retained?: boolean
+      readonly reason?: NimiScopeChangeReason
+      readonly webView?: { readonly viewKey: string; readonly scope: NimiAppScope | null } | null
+      readonly displayName?: string
+      readonly accountId?: string
+    }
   ) => void
-  dispatchRevoked: () => void
+  dispatchStateChange: (snapshot?: FakeShellSnapshot) => void
+  dispatchDisconnected: (detail?: { readonly manual?: boolean; readonly retained?: boolean }) => void
+  dispatchRevoked: (options?: {
+    readonly keepSignedIn?: boolean
+    readonly pendingRevocation?: boolean
+    readonly reasonCode?: string
+  }) => void
 } {
   const el = document.createElement('div') as unknown as NimiShellElement & {
     scope: NimiAppScope | null
-    snapshot: { identity: { status: string; user?: { displayName: string } } }
+    snapshot: FakeShellSnapshot
     openCenter: ReturnType<typeof vi.fn>
   }
   const openCenter = vi.fn()
   Object.defineProperty(el, 'ready', { value: true, configurable: true })
   Object.defineProperty(el, 'scope', { value: null, writable: true, configurable: true })
   Object.defineProperty(el, 'snapshot', {
-    value: { identity: { status: 'signed-out' } },
+    value: { identity: { status: 'signed-out' }, webView: null },
     writable: true,
     configurable: true,
   })
@@ -138,14 +167,49 @@ function createFakeShellElement(): {
   return {
     shell: el,
     openCenter,
+    setState(scope, snapshot) {
+      ;(el as { scope: NimiAppScope | null }).scope = scope
+      ;(el as { snapshot: FakeShellSnapshot }).snapshot = snapshot
+    },
     dispatchScope(scope, viewKey, options = {}) {
       ;(el as { scope: NimiAppScope | null }).scope = scope
       if (scope) {
-        ;(el as { snapshot: unknown }).snapshot = {
-          identity: { status: 'signed-in', user: { displayName: 'Alice' } },
+        const user = {
+          displayName: options.displayName ?? 'Alice',
+          ...(options.accountId ? { accountId: options.accountId } : {}),
+        }
+        ;(el as { snapshot: FakeShellSnapshot }).snapshot = {
+          identity: { status: 'signed-in', user },
+          runtime: { status: 'connected', scope },
+          pendingRevocation: false,
+          issue: null,
+          webView: options.webView !== undefined ? options.webView : null,
+        }
+      } else if (options.reason === 'manual-disconnect') {
+        ;(el as { snapshot: FakeShellSnapshot }).snapshot = {
+          ...(el.snapshot ?? { identity: { status: 'signed-in', user: { displayName: 'Alice' } } }),
+          runtime: { status: 'disconnected' },
+          webView: null,
+        }
+      } else if (options.retained === true) {
+        ;(el as { snapshot: FakeShellSnapshot }).snapshot = {
+          ...(el.snapshot ?? { identity: { status: 'signed-in', user: { displayName: 'Alice' } } }),
+          runtime: { status: 'recovering' },
+          webView:
+            options.webView !== undefined
+              ? options.webView
+              : viewKey
+                ? { viewKey, scope: null }
+                : null,
         }
       } else if (options.retained === false || options.reason === 'signed-out') {
-        ;(el as { snapshot: unknown }).snapshot = { identity: { status: 'signed-out' } }
+        ;(el as { snapshot: FakeShellSnapshot }).snapshot = {
+          identity: { status: 'signed-out' },
+          runtime: { status: 'disconnected' },
+          pendingRevocation: false,
+          issue: null,
+          webView: null,
+        }
       }
       el.dispatchEvent(
         new CustomEvent('nimi:scope-change', {
@@ -158,10 +222,33 @@ function createFakeShellElement(): {
         })
       )
     },
-    dispatchRevoked() {
+    dispatchStateChange(snapshot) {
+      if (snapshot) {
+        ;(el as { snapshot: FakeShellSnapshot }).snapshot = snapshot
+      }
+      el.dispatchEvent(
+        new CustomEvent('nimi:state-change', {
+          detail: snapshot ? { snapshot } : {},
+        })
+      )
+    },
+    dispatchDisconnected(detail = { manual: false, retained: true }) {
       ;(el as { scope: NimiAppScope | null }).scope = null
-      ;(el as { snapshot: unknown }).snapshot = { identity: { status: 'signed-out' } }
-      el.dispatchEvent(new CustomEvent('nimi:revoked', { detail: { reasonCode: 'REVOKED' } }))
+      el.dispatchEvent(new CustomEvent('nimi:disconnected', { detail }))
+    },
+    dispatchRevoked(options = {}) {
+      ;(el as { scope: NimiAppScope | null }).scope = null
+      const reasonCode = options.reasonCode ?? 'RUNTIME_CLIENT_SOURCE_PAUSED'
+      ;(el as { snapshot: FakeShellSnapshot }).snapshot = {
+        identity: options.keepSignedIn
+          ? (el.snapshot?.identity ?? { status: 'signed-in', user: { displayName: 'Alice' } })
+          : { status: 'signed-out' },
+        runtime: { status: 'disconnected' },
+        pendingRevocation: options.pendingRevocation ?? false,
+        issue: { reasonCode, message: 'Revoked' },
+        webView: null,
+      }
+      el.dispatchEvent(new CustomEvent('nimi:revoked', { detail: { reasonCode } }))
     },
   }
 }
@@ -199,7 +286,11 @@ function createSlowPlannerScope(): { scope: NimiAppScope; cancelSpy: ReturnType<
 }
 
 describe('Nimi PC Calendar Backup & Scope Safety', () => {
+  const localStorageMock = createLocalStorageMock()
+
   beforeEach(() => {
+    localStorageMock.reset()
+    localStorageMock.install()
     window.localStorage.clear()
     setRequireRuntimeOverride(null)
     useCalendarStore.setState({
@@ -222,6 +313,7 @@ describe('Nimi PC Calendar Backup & Scope Safety', () => {
   afterEach(() => {
     abortAllNimiPlannerStreams()
     setRequireRuntimeOverride(null)
+    localStorageMock.reset()
   })
 
   it('starts passively without calling requireNimiRuntime, openCenter, or mutating local events', () => {
@@ -419,13 +511,144 @@ describe('Nimi PC Calendar Backup & Scope Safety', () => {
     expect(shouldClearPrivateAccountCache({ retained: true, reason: 'transient-disconnect' })).toBe(
       false
     )
-    expect(shouldClearPrivateAccountCache({ retained: true, reason: 'signed-out' })).toBe(false)
+    expect(shouldClearPrivateAccountCache({ retained: true })).toBe(false)
     expect(shouldClearPrivateAccountCache({ reason: 'transient-disconnect' })).toBe(false)
     expect(shouldClearPrivateAccountCache({})).toBe(false)
+    // Explicit signed-out and revoked always clear private account caches regardless of retained flag.
+    expect(shouldClearPrivateAccountCache({ retained: true, reason: 'signed-out' })).toBe(true)
+    expect(shouldClearPrivateAccountCache({ retained: true, reason: 'revoked' })).toBe(true)
     expect(shouldClearPrivateAccountCache({ retained: false, reason: 'signed-out' })).toBe(true)
     expect(shouldClearPrivateAccountCache({ retained: false, reason: 'revoked' })).toBe(true)
     expect(shouldClearPrivateAccountCache({ reason: 'revoked' })).toBe(true)
     expect(shouldClearPrivateAccountCache({ reason: 'manual-disconnect' })).toBe(true)
+    expect(shouldClearPrivateAccountCache({ reason: 'session-changed' })).toBe(true)
+
+    expect(shouldIsolateRestoredWorkspace({ retained: true, reason: 'transient-disconnect' })).toBe(
+      false
+    )
+    expect(shouldIsolateRestoredWorkspace({ retained: false, reason: 'manual-disconnect' })).toBe(
+      false
+    )
+    expect(shouldIsolateRestoredWorkspace({ retained: false, reason: 'signed-out' })).toBe(true)
+    expect(shouldIsolateRestoredWorkspace({ retained: true, reason: 'signed-out' })).toBe(true)
+    expect(shouldIsolateRestoredWorkspace({ retained: false, reason: 'revoked' })).toBe(true)
+    expect(shouldIsolateRestoredWorkspace({ retained: false, reason: 'session-changed' })).toBe(
+      true
+    )
+  })
+
+  it('isolates restored calendars cleanly across cross-account viewKey switch, sign-out, and reload', async () => {
+    const aliceMem = createInMemoryRuntimeStorage()
+    const bobMem = createInMemoryRuntimeStorage()
+
+    const aliceBackup: CalinoBackupPayload = {
+      format: 'calino.nimi-backup/v1',
+      schemaVersion: 1,
+      revision: 4,
+      updatedAt: '2026-12-18T10:00:00.000Z',
+      clientId: 'pc-alice',
+      summary: { eventCount: 1, calendarCount: 1, categoryCount: 0 },
+      data: {
+        calendars: useCalendarStore.getState().calendars,
+        events: [makeEvent('alice-secret-1', 'Alice Private Roadmap')],
+        categories: [],
+        autoCategoryRules: [],
+      },
+    }
+    const bobBackup: CalinoBackupPayload = {
+      format: 'calino.nimi-backup/v1',
+      schemaVersion: 1,
+      revision: 7,
+      updatedAt: '2026-12-18T11:00:00.000Z',
+      clientId: 'pc-bob',
+      summary: { eventCount: 1, calendarCount: 1, categoryCount: 0 },
+      data: {
+        calendars: useCalendarStore.getState().calendars,
+        events: [makeEvent('bob-event-1', 'Bob Design Critique')],
+        categories: [],
+        autoCategoryRules: [],
+      },
+    }
+    aliceMem.jsonDocs.set(CALINO_BACKUP_JSON_PATH, aliceBackup)
+    bobMem.jsonDocs.set(CALINO_BACKUP_JSON_PATH, bobBackup)
+
+    const aliceScope: NimiAppScope = {
+      viewKey: 'acct-alice',
+      signal: new AbortController().signal,
+      features: {} as NimiAppScope['features'],
+      client: { storage: aliceMem.storage } as unknown as NimiAppScope['client'],
+    }
+    const bobScope: NimiAppScope = {
+      viewKey: 'acct-bob',
+      signal: new AbortController().signal,
+      features: {} as NimiAppScope['features'],
+      client: { storage: bobMem.storage } as unknown as NimiAppScope['client'],
+    }
+
+    const { shell, dispatchScope } = createFakeShellElement()
+    const controller = new NimiCalendarSyncController()
+    controller.attachShell(shell)
+
+    // 1. Alice connects and explicitly restores Alice's private backup.
+    dispatchScope(aliceScope, 'acct-alice', { retained: true, reason: 'connected' })
+    setRequireRuntimeOverride(async () => ({ ok: true, scope: aliceScope }))
+    await expect(controller.restoreFromNimiPc()).resolves.toBe('restored')
+    expect(useCalendarStore.getState().events.map((e) => e.id)).toEqual(['alice-secret-1'])
+    expect(window.localStorage.getItem(CALINO_WORKSPACE_OWNER_KEY)).toBe('acct-alice')
+
+    // 2. Transient disconnect preserves Alice's restored calendar & retained metadata.
+    dispatchScope(null, 'acct-alice', { retained: true, reason: 'transient-disconnect' })
+    expect(useCalendarStore.getState().events.map((e) => e.id)).toEqual(['alice-secret-1'])
+    expect(controller.getSnapshot().viewKey).toBe('acct-alice')
+
+    // 3. Start an in-flight Alice AI stream, then switch directly to Bob's account.
+    const slow = createSlowPlannerScope()
+    setRequireRuntimeOverride(async () => ({ ok: true, scope: slow.scope }))
+    const streamPromise = streamParseScheduleEvent({
+      prompt: 'Alice lunch',
+      referenceDate: new Date('2026-12-18T10:00:00'),
+      timezone: 'UTC',
+    })
+    await vi.waitFor(() => {
+      expect(slow.scope.client.ai.text.streamTurn).toHaveBeenCalledTimes(1)
+    })
+
+    dispatchScope(bobScope, 'acct-bob', { retained: false, reason: 'connected' })
+
+    // In-flight Alice AI stream is aborted, Alice's restored calendar is scrubbed, Bob's metadata loads.
+    const streamRes = await streamPromise
+    expect(streamRes.status).toBe('cancelled')
+    expect(slow.cancelSpy).toHaveBeenCalled()
+    expect(useCalendarStore.getState().events).toEqual([])
+    expect(window.localStorage.getItem(CALINO_WORKSPACE_OWNER_KEY)).toBeNull()
+    await vi.waitFor(() => {
+      expect(controller.getSnapshot().revision).toBe(7)
+    })
+    expect(controller.getSnapshot().viewKey).toBe('acct-bob')
+
+    // 4. Bob explicitly restores Bob's backup, then explicitly signs out -> Bob's restored calendar is scrubbed.
+    setRequireRuntimeOverride(async () => ({ ok: true, scope: bobScope }))
+    await expect(controller.restoreFromNimiPc()).resolves.toBe('restored')
+    expect(useCalendarStore.getState().events.map((e) => e.id)).toEqual(['bob-event-1'])
+
+    dispatchScope(null, null, { retained: false, reason: 'signed-out' })
+    expect(useCalendarStore.getState().events).toEqual([])
+    expect(controller.getSnapshot().viewKey).toBeNull()
+    expect(controller.getSnapshot().revision).toBe(0)
+    expect(window.localStorage.getItem(CALINO_WORKSPACE_OWNER_KEY)).toBeNull()
+
+    // 5. Simulated reload: localStorage still marks workspace as Alice's, fresh controller connects as Bob -> isolated!
+    useCalendarStore.getState().addEvent(makeEvent('alice-stale-1', 'Alice Stale After Reload'))
+    window.localStorage.setItem(CALINO_WORKSPACE_OWNER_KEY, 'acct-alice')
+    const reloadedController = new NimiCalendarSyncController()
+    const reloadedShell = createFakeShellElement()
+    reloadedController.attachShell(reloadedShell.shell)
+    reloadedShell.dispatchScope(bobScope, 'acct-bob', { retained: false, reason: 'connected' })
+    expect(useCalendarStore.getState().events).toEqual([])
+    expect(window.localStorage.getItem(CALINO_WORKSPACE_OWNER_KEY)).toBeNull()
+
+    controller.stop()
+    reloadedController.stop()
   })
 
   it('uses isNimiStorageNotFoundError for missing backups and re-throws non-not-found errors', async () => {
@@ -515,5 +738,431 @@ describe('Nimi PC Calendar Backup & Scope Safety', () => {
     const storedAsset = mem.assetsMap.get(CALINO_BACKUP_ASSET_PATH)!
     storedAsset.bytes = new TextEncoder().encode('{"tampered":true}')
     await expect(readCalinoBackup(mem.storage)).rejects.toThrow(/integrity check failed/i)
+  })
+
+  it('resolves Hosted Web webView.viewKey vs Desktop scope.viewKey consistently without stale bleed', () => {
+    const aliceScope1: NimiAppScope = {
+      viewKey: 'connection-1',
+      signal: new AbortController().signal,
+      features: {} as NimiAppScope['features'],
+      client: {} as NimiAppScope['client'],
+    }
+    const bobScope1: NimiAppScope = {
+      viewKey: 'connection-2',
+      signal: new AbortController().signal,
+      features: {} as NimiAppScope['features'],
+      client: {} as NimiAppScope['client'],
+    }
+
+    const fake = createFakeShellElement()
+    // 1. Explicit viewKey always wins.
+    fake.setState(aliceScope1, {
+      identity: { status: 'signed-in', user: { displayName: 'Alice' } },
+      webView: { viewKey: 'web-1-1', scope: aliceScope1 },
+    })
+    expect(resolveViewKey(aliceScope1, 'explicit-key', fake.shell)).toBe('explicit-key')
+
+    // 2. Hosted Web matching webView.scope === scope prefers webView.viewKey.
+    expect(resolveViewKey(aliceScope1, undefined, fake.shell)).toBe('web-1-1')
+
+    // 3. Stale webView bound to another scope never bleeds into a different live scope.
+    expect(resolveViewKey(bobScope1, undefined, fake.shell)).toBe('connection-2')
+
+    // 4. Retained webView with null scope still resolves webView.viewKey while signed-in.
+    fake.setState(aliceScope1, {
+      identity: { status: 'signed-in', user: { displayName: 'Alice' } },
+      webView: { viewKey: 'web-1-1', scope: null },
+    })
+    expect(resolveViewKey(aliceScope1, undefined, fake.shell)).toBe('web-1-1')
+
+    // 5. Desktop (managed-web) where webView is null falls back to scope.viewKey.
+    fake.setState(aliceScope1, {
+      identity: { status: 'signed-in', user: { displayName: 'Alice' } },
+      webView: null,
+    })
+    expect(resolveViewKey(aliceScope1, undefined, fake.shell)).toBe('connection-1')
+
+    // 6. Signed-out snapshot ignores any stale webView.
+    fake.setState(null, {
+      identity: { status: 'signed-out' },
+      webView: { viewKey: 'web-1-1', scope: null },
+    })
+    expect(resolveViewKey(bobScope1, undefined, fake.shell)).toBe('connection-2')
+
+    // 7. Workspace owner prefers durable accountId when present, falling back to viewKey.
+    expect(
+      resolveWorkspaceOwnerKey('web-1-1', {
+        identity: {
+          status: 'signed-in',
+          user: { displayName: 'Alice', accountId: 'acct-uuid-1' },
+          viewKey: 'identity-1',
+          signal: new AbortController().signal,
+        },
+        runtime: { status: 'disconnected' },
+        busy: 'none',
+        issue: null,
+        pendingRevocation: false,
+        webView: null,
+      })
+    ).toBe('account:acct-uuid-1')
+    expect(resolveWorkspaceOwnerKey('web-1-1', null)).toBe('web-1-1')
+  })
+
+  it('preserves Hosted Web restored calendar across pre-connected attachShell, restore, transient disconnect, reconnect (connection-1 -> connection-2), and backup', async () => {
+    const mem = createInMemoryRuntimeStorage()
+    const remotePayload: CalinoBackupPayload = {
+      format: 'calino.nimi-backup/v1',
+      schemaVersion: 1,
+      revision: 6,
+      updatedAt: '2026-12-19T08:00:00.000Z',
+      clientId: 'pc-hosted-web',
+      summary: { eventCount: 2, calendarCount: 1, categoryCount: 0 },
+      data: {
+        calendars: useCalendarStore.getState().calendars,
+        events: [
+          makeEvent('hw-ev-1', 'Hosted Web Standup'),
+          makeEvent('hw-ev-2', 'Hosted Web Design Review'),
+        ],
+        categories: [],
+        autoCategoryRules: [],
+      },
+    }
+    mem.jsonDocs.set(CALINO_BACKUP_JSON_PATH, remotePayload)
+
+    const conn1Scope: NimiAppScope = {
+      viewKey: 'connection-1',
+      signal: new AbortController().signal,
+      features: {} as NimiAppScope['features'],
+      client: { storage: mem.storage } as unknown as NimiAppScope['client'],
+    }
+    const conn2Scope: NimiAppScope = {
+      viewKey: 'connection-2',
+      signal: new AbortController().signal,
+      features: {} as NimiAppScope['features'],
+      client: { storage: mem.storage } as unknown as NimiAppScope['client'],
+    }
+
+    const fake = createFakeShellElement()
+    // Pre-connected Hosted Web shell before attachShell: scope.viewKey is 'connection-1', webView.viewKey is 'web-1-1'.
+    fake.setState(conn1Scope, {
+      identity: { status: 'signed-in', user: { displayName: 'Alice' } },
+      runtime: { status: 'connected', scope: conn1Scope },
+      webView: { viewKey: 'web-1-1', scope: conn1Scope },
+    })
+
+    const controller = new NimiCalendarSyncController()
+    controller.attachShell(fake.shell)
+
+    // Pre-connected attachShell must resolve stable 'web-1-1', NOT 'connection-1'.
+    await vi.waitFor(() => {
+      expect(controller.getSnapshot().revision).toBe(6)
+    })
+    expect(controller.getSnapshot().viewKey).toBe('web-1-1')
+
+    // Explicit restore on connection-1 must persist 'web-1-1' as workspace owner.
+    setRequireRuntimeOverride(async () => ({ ok: true, scope: conn1Scope }))
+    await expect(controller.restoreFromNimiPc()).resolves.toBe('restored')
+    expect(controller.getSnapshot().viewKey).toBe('web-1-1')
+    expect(window.localStorage.getItem(CALINO_WORKSPACE_OWNER_KEY)).toBe('web-1-1')
+    expect(useCalendarStore.getState().events.map((e) => e.id)).toEqual(['hw-ev-1', 'hw-ev-2'])
+
+    // Retained transient disconnect keeps restored events and viewKey 'web-1-1'.
+    fake.dispatchScope(null, 'web-1-1', {
+      retained: true,
+      reason: 'transient-disconnect',
+      webView: { viewKey: 'web-1-1', scope: null },
+    })
+    expect(controller.getSnapshot().connected).toBe(false)
+    expect(controller.getSnapshot().viewKey).toBe('web-1-1')
+    expect(useCalendarStore.getState().events.map((e) => e.id)).toEqual(['hw-ev-1', 'hw-ev-2'])
+
+    // Reconnect under new per-connection scope ('connection-2') on the same Hosted Web view ('web-1-1').
+    fake.dispatchScope(conn2Scope, 'web-1-1', {
+      retained: true,
+      reason: 'connected',
+      webView: { viewKey: 'web-1-1', scope: conn2Scope },
+    })
+    await vi.waitFor(() => {
+      expect(controller.getSnapshot().connected).toBe(true)
+    })
+    expect(controller.getSnapshot().viewKey).toBe('web-1-1')
+    expect(useCalendarStore.getState().events.map((e) => e.id)).toEqual(['hw-ev-1', 'hw-ev-2'])
+
+    // User adds an event after reconnect and clicks Backup -> MUST NOT wipe restored calendar!
+    useCalendarStore.getState().addEvent(makeEvent('hw-ev-3', 'Added After Reconnect'))
+    setRequireRuntimeOverride(async () => ({ ok: true, scope: conn2Scope }))
+    await expect(controller.backupToNimiPc()).resolves.toBe(true)
+
+    expect(controller.getSnapshot().viewKey).toBe('web-1-1')
+    expect(controller.getSnapshot().revision).toBe(7)
+    expect(useCalendarStore.getState().events.map((e) => e.id)).toEqual([
+      'hw-ev-1',
+      'hw-ev-2',
+      'hw-ev-3',
+    ])
+    const saved = await readCalinoBackup(mem.storage)
+    expect(saved?.revision).toBe(7)
+    expect(saved?.data.events.map((e) => e.id)).toEqual(['hw-ev-1', 'hw-ev-2', 'hw-ev-3'])
+
+    controller.stop()
+  })
+
+  it('clears Hosted Web restored workspace and isolates backups across web-1-1 -> web-2-1 account switch and cross-reload accountId change', async () => {
+    const aliceMem = createInMemoryRuntimeStorage()
+    const bobMem = createInMemoryRuntimeStorage()
+
+    const aliceBackup: CalinoBackupPayload = {
+      format: 'calino.nimi-backup/v1',
+      schemaVersion: 1,
+      revision: 3,
+      updatedAt: '2026-12-19T09:00:00.000Z',
+      clientId: 'pc-alice',
+      summary: { eventCount: 1, calendarCount: 1, categoryCount: 0 },
+      data: {
+        calendars: useCalendarStore.getState().calendars,
+        events: [makeEvent('alice-hw-1', 'Alice Hosted Web Private')],
+        categories: [],
+        autoCategoryRules: [],
+      },
+    }
+    aliceMem.jsonDocs.set(CALINO_BACKUP_JSON_PATH, aliceBackup)
+
+    const aliceScope: NimiAppScope = {
+      viewKey: 'connection-1',
+      signal: new AbortController().signal,
+      features: {} as NimiAppScope['features'],
+      client: { storage: aliceMem.storage } as unknown as NimiAppScope['client'],
+    }
+    const bobScope: NimiAppScope = {
+      viewKey: 'connection-2',
+      signal: new AbortController().signal,
+      features: {} as NimiAppScope['features'],
+      client: { storage: bobMem.storage } as unknown as NimiAppScope['client'],
+    }
+
+    const fake = createFakeShellElement()
+    const controller = new NimiCalendarSyncController()
+    controller.attachShell(fake.shell)
+
+    // 1. Alice connects on web-1-1 and restores Alice's calendar.
+    fake.dispatchScope(aliceScope, 'web-1-1', {
+      retained: false,
+      reason: 'connected',
+      webView: { viewKey: 'web-1-1', scope: aliceScope },
+    })
+    setRequireRuntimeOverride(async () => ({ ok: true, scope: aliceScope }))
+    await expect(controller.restoreFromNimiPc()).resolves.toBe('restored')
+    expect(useCalendarStore.getState().events.map((e) => e.id)).toEqual(['alice-hw-1'])
+
+    // 2. Switch to Bob on web-2-1 -> Alice's restored workspace must be wiped and NEVER backed up to Bob.
+    fake.dispatchScope(bobScope, 'web-2-1', {
+      retained: false,
+      reason: 'connected',
+      displayName: 'Bob',
+      webView: { viewKey: 'web-2-1', scope: bobScope },
+    })
+    expect(useCalendarStore.getState().events).toEqual([])
+    expect(window.localStorage.getItem(CALINO_WORKSPACE_OWNER_KEY)).toBeNull()
+    expect(controller.getSnapshot().viewKey).toBe('web-2-1')
+
+    useCalendarStore.getState().addEvent(makeEvent('bob-hw-1', 'Bob Fresh Event'))
+    setRequireRuntimeOverride(async () => ({ ok: true, scope: bobScope }))
+    await expect(controller.backupToNimiPc()).resolves.toBe(true)
+    const bobSaved = await readCalinoBackup(bobMem.storage)
+    expect(bobSaved?.revision).toBe(1)
+    expect(bobSaved?.data.events.map((e) => e.id)).toEqual(['bob-hw-1'])
+    controller.stop()
+
+    // 3. Cross-reload isolation with accountId even when fresh page loads reuse 'web-1-1' and 'connection-1'.
+    const reload1Shell = createFakeShellElement()
+    const reload1Controller = new NimiCalendarSyncController()
+    reload1Controller.attachShell(reload1Shell.shell)
+    reload1Shell.dispatchScope(aliceScope, 'web-1-1', {
+      retained: false,
+      reason: 'connected',
+      displayName: 'Alice',
+      accountId: 'user-alice',
+      webView: { viewKey: 'web-1-1', scope: aliceScope },
+    })
+    setRequireRuntimeOverride(async () => ({ ok: true, scope: aliceScope }))
+    await expect(reload1Controller.restoreFromNimiPc()).resolves.toBe('restored')
+    expect(window.localStorage.getItem(CALINO_WORKSPACE_OWNER_KEY)).toBe('account:user-alice')
+    expect(useCalendarStore.getState().events.map((e) => e.id)).toEqual(['alice-hw-1'])
+    reload1Controller.stop()
+
+    // Fresh page load where Bob signs in and also gets counter 'web-1-1' / 'connection-1'.
+    const bobReloadScope: NimiAppScope = {
+      viewKey: 'connection-1',
+      signal: new AbortController().signal,
+      features: {} as NimiAppScope['features'],
+      client: { storage: bobMem.storage } as unknown as NimiAppScope['client'],
+    }
+    const reload2Shell = createFakeShellElement()
+    const reload2Controller = new NimiCalendarSyncController()
+    reload2Controller.attachShell(reload2Shell.shell)
+    reload2Shell.dispatchScope(bobReloadScope, 'web-1-1', {
+      retained: false,
+      reason: 'connected',
+      displayName: 'Bob',
+      accountId: 'user-bob',
+      webView: { viewKey: 'web-1-1', scope: bobReloadScope },
+    })
+    expect(useCalendarStore.getState().events).toEqual([])
+    expect(window.localStorage.getItem(CALINO_WORKSPACE_OWNER_KEY)).toBeNull()
+    reload2Controller.stop()
+  })
+
+  it('clears restored workspace and stale lastError/lastConfirmedAt on nimi:state-change-only explicit signed-out after manual-disconnect or revoked', async () => {
+    const mem = createInMemoryRuntimeStorage()
+    const aliceBackup: CalinoBackupPayload = {
+      format: 'calino.nimi-backup/v1',
+      schemaVersion: 1,
+      revision: 2,
+      updatedAt: '2026-12-19T10:00:00.000Z',
+      clientId: 'pc-alice',
+      summary: { eventCount: 1, calendarCount: 1, categoryCount: 0 },
+      data: {
+        calendars: useCalendarStore.getState().calendars,
+        events: [makeEvent('alice-priv-1', 'Alice Private Event')],
+        categories: [],
+        autoCategoryRules: [],
+      },
+    }
+    mem.jsonDocs.set(CALINO_BACKUP_JSON_PATH, aliceBackup)
+
+    const aliceScope: NimiAppScope = {
+      viewKey: 'connection-1',
+      signal: new AbortController().signal,
+      features: {} as NimiAppScope['features'],
+      client: { storage: mem.storage } as unknown as NimiAppScope['client'],
+    }
+
+    const fake = createFakeShellElement()
+    const controller = new NimiCalendarSyncController()
+    controller.attachShell(fake.shell)
+
+    // Scenario A: manual-disconnect -> backup error -> nimi:state-change-only explicit signed-out.
+    fake.dispatchScope(aliceScope, 'web-1-1', {
+      retained: false,
+      reason: 'connected',
+      displayName: 'Alice',
+      accountId: 'user-alice',
+      webView: { viewKey: 'web-1-1', scope: aliceScope },
+    })
+    setRequireRuntimeOverride(async () => ({ ok: true, scope: aliceScope }))
+    await expect(controller.restoreFromNimiPc()).resolves.toBe('restored')
+    expect(useCalendarStore.getState().events.map((e) => e.id)).toEqual(['alice-priv-1'])
+    expect(controller.getSnapshot().lastConfirmedAt).toBe('2026-12-19T10:00:00.000Z')
+
+    // Manual disconnect keeps restored workspace while still signed in.
+    fake.dispatchScope(null, null, { retained: false, reason: 'manual-disconnect' })
+    fake.dispatchDisconnected({ manual: true, retained: false })
+    expect(useCalendarStore.getState().events.map((e) => e.id)).toEqual(['alice-priv-1'])
+    expect(window.localStorage.getItem(CALINO_WORKSPACE_OWNER_KEY)).toBe('account:user-alice')
+
+    // Trigger a stale backup error while disconnected (e.g. non-connection-required failure).
+    setRequireRuntimeOverride(
+      async () =>
+        ({
+          ok: false,
+          reason: 'unavailable',
+          reasonCode: 'UNEXPECTED_ERROR',
+          prompted: false,
+        }) as unknown as NimiRequireRuntimeResult
+    )
+    await expect(controller.backupToNimiPc()).resolves.toBe(false)
+    expect(controller.getSnapshot().syncState).toBe('error')
+    expect(controller.getSnapshot().lastError).not.toBeNull()
+
+    // Explicit sign-out emits ONLY nimi:state-change (no nimi:scope-change because scope/viewKey are already null).
+    fake.setState(null, {
+      identity: { status: 'signed-out' },
+      runtime: { status: 'disconnected' },
+      pendingRevocation: false,
+      issue: null,
+      webView: null,
+    })
+    // Also exercise detail?.snapshot fallback to shell.snapshot when detail.snapshot is omitted.
+    fake.dispatchStateChange()
+
+    expect(useCalendarStore.getState().events).toEqual([])
+    expect(window.localStorage.getItem(CALINO_WORKSPACE_OWNER_KEY)).toBeNull()
+    expect(controller.getSnapshot().syncState).toBe('idle')
+    expect(controller.getSnapshot().lastError).toBeNull()
+    expect(controller.getSnapshot().lastConfirmedAt).toBeNull()
+    expect(controller.getSnapshot().viewKey).toBeNull()
+
+    // Scenario B: revoked -> stale error -> nimi:state-change-only explicit signed-out.
+    fake.dispatchScope(aliceScope, 'web-1-2', {
+      retained: false,
+      reason: 'connected',
+      displayName: 'Alice',
+      accountId: 'user-alice',
+      webView: { viewKey: 'web-1-2', scope: aliceScope },
+    })
+    setRequireRuntimeOverride(async () => ({ ok: true, scope: aliceScope }))
+    await expect(controller.restoreFromNimiPc()).resolves.toBe('restored')
+    expect(useCalendarStore.getState().events.map((e) => e.id)).toEqual(['alice-priv-1'])
+
+    // Revocation while signed-in clears restored workspace & metadata.
+    fake.dispatchRevoked({ keepSignedIn: true, pendingRevocation: true })
+    expect(useCalendarStore.getState().events).toEqual([])
+    expect(controller.getSnapshot().lastConfirmedAt).toBeNull()
+
+    // Suppose a stale backup error occurs while revoked before explicit sign-out.
+    setRequireRuntimeOverride(
+      async () =>
+        ({
+          ok: false,
+          reason: 'revoked',
+          reasonCode: 'REVOKED_ERROR',
+          prompted: false,
+        }) as unknown as NimiRequireRuntimeResult
+    )
+    await expect(controller.backupToNimiPc()).resolves.toBe(false)
+    expect(controller.getSnapshot().syncState).toBe('error')
+    expect(controller.getSnapshot().lastError).not.toBeNull()
+
+    // Explicit sign-out via nimi:state-change-only must clear stale lastError & return to idle.
+    fake.dispatchStateChange({
+      identity: { status: 'signed-out' },
+      runtime: { status: 'disconnected' },
+      pendingRevocation: false,
+      issue: null,
+      webView: null,
+    })
+    expect(controller.getSnapshot().syncState).toBe('idle')
+    expect(controller.getSnapshot().lastError).toBeNull()
+    expect(controller.getSnapshot().lastConfirmedAt).toBeNull()
+    expect(controller.getSnapshot().viewKey).toBeNull()
+    expect(window.localStorage.getItem(CALINO_WORKSPACE_OWNER_KEY)).toBeNull()
+
+    // Scenario C: nimi:state-change-only revocation (pendingRevocation / revocation reasonCode) clears restored workspace & lastConfirmedAt.
+    fake.dispatchScope(aliceScope, 'web-1-3', {
+      retained: false,
+      reason: 'connected',
+      displayName: 'Alice',
+      accountId: 'user-alice',
+      webView: { viewKey: 'web-1-3', scope: aliceScope },
+    })
+    setRequireRuntimeOverride(async () => ({ ok: true, scope: aliceScope }))
+    await expect(controller.restoreFromNimiPc()).resolves.toBe('restored')
+    expect(useCalendarStore.getState().events.map((e) => e.id)).toEqual(['alice-priv-1'])
+    expect(controller.getSnapshot().lastConfirmedAt).toBe('2026-12-19T10:00:00.000Z')
+
+    fake.dispatchStateChange({
+      identity: { status: 'signed-in', user: { displayName: 'Alice', accountId: 'user-alice' } },
+      runtime: { status: 'disconnected' },
+      pendingRevocation: true,
+      issue: { reasonCode: 'RUNTIME_CLIENT_SOURCE_PAUSED', message: 'Paused' },
+      webView: null,
+    })
+    expect(useCalendarStore.getState().events).toEqual([])
+    expect(controller.getSnapshot().lastConfirmedAt).toBeNull()
+    expect(controller.getSnapshot().viewKey).toBeNull()
+    expect(controller.getSnapshot().accountLabel).toBeNull()
+    expect(window.localStorage.getItem(CALINO_WORKSPACE_OWNER_KEY)).toBeNull()
+
+    controller.stop()
   })
 })

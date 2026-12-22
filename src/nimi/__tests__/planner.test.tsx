@@ -23,6 +23,7 @@ import {
 } from '../planner'
 import { NimiAssistantDrawer } from '../NimiAssistantDrawer'
 import { NimiBackupCard } from '../NimiBackupCard'
+import { nimiCalendarSync } from '../storage-sync'
 import type { CalendarEvent } from '@/types'
 
 function createFakeStream(
@@ -338,6 +339,95 @@ describe('Nimi AI Schedule Planner', () => {
     expect(storedEvents).toHaveLength(1)
     expect(storedEvents[0].title).toBe('Nimi 生态路线图评审')
     expect(storedEvents[0].reminders?.[0].minutesBefore).toBe(15)
+  })
+
+  it('does not add any event when declining an AI schedule suggestion via Discard or closing drawer', async () => {
+    const payload = JSON.stringify({
+      title: 'Unconfirmed AI Suggestion',
+      date: '2026-12-20',
+      startTime: '14:00',
+      endTime: '15:00',
+      isAllDay: false,
+    })
+    const streamTurn = vi.fn(async () =>
+      createFakeStream([
+        { type: 'delta', text: payload, traceId: 't-decline', sequence: '1', itemIndex: 0 },
+        { type: 'completed', finishReason: 'stop', traceId: 't-decline', sequence: '2' },
+      ])
+    )
+    setRequireRuntimeOverride(async () => ({ ok: true, scope: createFakeScope(streamTurn) }))
+
+    const onClose = vi.fn()
+    render(<NimiAssistantDrawer isOpen onClose={onClose} />)
+
+    fireEvent.change(screen.getByTestId('nimi-quick-add-input'), {
+      target: { value: 'Tomorrow 2pm-3pm Unconfirmed AI Suggestion' },
+    })
+    fireEvent.click(screen.getByTestId('nimi-quick-add-parse'))
+
+    await waitFor(() => {
+      expect(screen.getByTestId('nimi-quick-add-preview')).toBeInTheDocument()
+    })
+
+    // Before confirmation, nothing is written to the calendar store.
+    expect(useCalendarStore.getState().events).toHaveLength(0)
+
+    // Declining via Discard removes the preview and adds zero events.
+    fireEvent.click(screen.getByTestId('nimi-quick-add-discard'))
+    expect(screen.queryByTestId('nimi-quick-add-preview')).not.toBeInTheDocument()
+    expect(useCalendarStore.getState().events).toHaveLength(0)
+
+    // Re-parse and close the drawer without confirming -> still zero events added.
+    fireEvent.click(screen.getByTestId('nimi-quick-add-parse'))
+    await waitFor(() => {
+      expect(screen.getByTestId('nimi-quick-add-preview')).toBeInTheDocument()
+    })
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(onClose).toHaveBeenCalledTimes(1)
+    expect(useCalendarStore.getState().events).toHaveLength(0)
+  })
+
+  it('clears in-drawer AI digest when switching Nimi account viewKey or signing out, while preserving on transient disconnect', async () => {
+    const digestTurn = vi.fn(async () =>
+      createFakeStream([
+        { type: 'delta', text: '## Alice Weekly Plan\n- 10:00 Secret Review', traceId: 't-dig', sequence: '1', itemIndex: 0 },
+        { type: 'completed', finishReason: 'stop', traceId: 't-dig', sequence: '2' },
+      ])
+    )
+    const aliceScope: NimiAppScope = {
+      viewKey: 'acct-alice-drawer',
+      signal: new AbortController().signal,
+      features: {} as NimiAppScope['features'],
+      client: {
+        ai: { text: { streamTurn: digestTurn } },
+        storage: {
+          readJson: vi.fn(async () => {
+            throw Object.assign(new Error('not-found'), { code: 'not-found' })
+          }),
+          assets: {} as NimiAppScope['client']['storage']['assets'],
+        },
+      } as unknown as NimiAppScope['client'],
+    }
+    setRequireRuntimeOverride(async () => ({ ok: true, scope: aliceScope }))
+    await nimiCalendarSync.handleScopeConnected(aliceScope, 'acct-alice-drawer')
+
+    render(<NimiAssistantDrawer isOpen onClose={vi.fn()} />)
+    fireEvent.click(screen.getByTestId('nimi-tab-digest'))
+    fireEvent.click(screen.getByTestId('nimi-digest-generate'))
+
+    await waitFor(() => {
+      expect(screen.getByTestId('nimi-digest-output')).toHaveTextContent('Alice Weekly Plan')
+    })
+
+    // Transient disconnect keeps viewKey intact -> digest output stays visible.
+    nimiCalendarSync.handleScopeLost({ clearPrivateCache: false, clearRestoredWorkspace: false })
+    expect(screen.getByTestId('nimi-digest-output')).toHaveTextContent('Alice Weekly Plan')
+
+    // Explicit sign-out clears viewKey -> Alice's digest output is purged from the drawer.
+    nimiCalendarSync.handleScopeLost({ clearPrivateCache: true, clearRestoredWorkspace: true })
+    await waitFor(() => {
+      expect(screen.queryByTestId('nimi-digest-output')).not.toBeInTheDocument()
+    })
   })
 
   it('checks planner slot readiness via official isNimiSlotReady helper', () => {
