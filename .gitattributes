@@ -2,3 +2,4 @@
 # Radicale. Newline conversion would stop them being byte-exact, and would make
 # the vCard payloads parse differently on Windows than in the Linux build.
 src/features/carddav/client/__tests__/fixtures/*.xml -text
+LICENSE -text
