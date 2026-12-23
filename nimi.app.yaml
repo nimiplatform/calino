@@ -8,10 +8,10 @@ carriers:
 locales:
   en:
     display_name: Calino
-    summary: Local-first calendar with month/week/day/agenda/task/journal views, .ics import/export, Nimi AI schedule assistant, and Nimi PC calendar backup.
+    summary: Schedule events on a local calendar and move between a month grid and an agenda. Try planning a week in your browser without an account.
   zh:
     display_name: Calino 日历
-    summary: 本地优先的私密日历，支持月/周/日/议程/待办/日记视图、.ics 导入导出、Nimi AI 日程助手与 Nimi PC 日历备份同步。
+    summary: 在本地日历记录活动，切换月历或议程查看安排。无需账号，就能在浏览器里规划一周。
 surface_tone: auto
 access_mode: guest-preview
 public_slug: calino
@@ -48,6 +48,74 @@ local_development:
     command: pnpm run dev:web
     local_port: 4405
 metadata:
+  storefront:
+    schema_version: 2
+    default_locale: en
+    primary_genre: lifestyle
+    tag_ids:
+      - local-first
+      - notes
+    brand:
+      accent_color: "#99522F"
+      surface_tone: light
+    locales:
+      en:
+        tagline: Give a plan a time and a place
+        highlights:
+          - id: month-tip
+            title: Keep a local calendar
+            description: Start with a calendar in this browser and review saved events when you return.
+            showcase_id: month
+      zh:
+        tagline: 从一个约定排到整月日程
+        highlights:
+          - id: month-tip
+            title: 单独安排本地日程
+            description: 用浏览器里的本地日历安排活动，下次打开时就能查看已保存的日程。
+            showcase_id: month
+    media:
+      capsule_wide:
+        default: assets/storefront/wide.png
+        alt:
+          en: Calino and a cream calendar page with a date circled in terracotta
+          zh: Calino 标志与一页米色日历，选中日期用陶土色标记
+      hero_banner:
+        default: assets/storefront/wide.png
+        alt:
+          en: Calino and a cream calendar page with a date circled in terracotta
+          zh: Calino 标志与一页米色日历，选中日期用陶土色标记
+        focal_point:
+          x: 0.5
+          y: 0.5
+      showcase:
+        - id: event
+          kind: poster
+          target_carrier: hosted-web
+          is_fictional_sample: true
+          default: assets/storefront/event.png
+          title:
+            en: Set the details
+            zh: 填好活动信息
+          caption:
+            en: Give an event a title, start and end times, and a location. Choose a local calendar before saving.
+            zh: 填写活动标题、开始和结束时间以及地点，再选择保存到哪个日历。
+          alt:
+            en: Sample winter market event at Riverside Hall in the offline calendar editor
+            zh: 离线日历中正在编辑的示例活动，冬日市集的地点设为 Riverside Hall
+        - id: month
+          kind: poster
+          target_carrier: hosted-web
+          is_fictional_sample: true
+          default: assets/storefront/month.png
+          title:
+            en: See the week in context
+            zh: 对照整月安排
+          caption:
+            en: Use the month grid to check what comes before and after the event. Switch to Agenda to read the schedule as a list.
+            zh: 在月历上查看活动前后的准备和收尾安排，切换到议程就能按时间浏览列表。
+          alt:
+            en: December calendar with sample vendor meetings, deliveries and market events
+            zh: 十二月月历中的示例日程，包括摊主会面、送货和市集活动
   release_notes: NIMI_RELEASE_NOTES.md
   icon: assets/icon.png
   homepage_url: https://github.com/nimiplatform/calino
