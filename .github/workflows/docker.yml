@@ -229,7 +229,9 @@ jobs:
 
   # ── Publish to GHCR (release tags only, native per-arch runners) ──
   build:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') &&
+      (github.repository != 'nimiplatform/calino' || github.event_name != 'push')
     needs: test
     runs-on: ${{ matrix.runner }}
     permissions:
@@ -378,7 +380,9 @@ jobs:
 
   # ── Publish proxy to GHCR (release tags or manual dispatch) ───
   proxy-build:
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_proxy)
+    if: >-
+      (startsWith(github.ref, 'refs/tags/v') && (github.repository != 'nimiplatform/calino' || github.event_name != 'push')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_proxy)
     needs: [test, proxy-test]
     runs-on: ${{ matrix.runner }}
     permissions:
