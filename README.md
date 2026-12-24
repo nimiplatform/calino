@@ -1,3 +1,9 @@
+> **Independent Nimi adaptation** of [Ivan-Malinovski/calino](https://github.com/Ivan-Malinovski/calino)
+>
+> Nimi maintains this unofficial fork. No upstream endorsement is implied. [Report issues with this version to Nimi](https://github.com/nimiplatform/calino/issues).
+>
+> Upstream maintainers are welcome to take over the integration. We honor requests to remove it even when the license allows continued use. [Adaptation policy](https://github.com/nimiplatform/nimi/blob/main/OPEN_SOURCE_ADAPTATIONS.md) · [ecosystem@nimi.ai](mailto:ecosystem@nimi.ai)
+
 # Calino
 
 **A lightweight CalDAV calendar for the web.**
